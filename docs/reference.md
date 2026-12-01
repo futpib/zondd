@@ -497,8 +497,9 @@ choices are omitted from the diff. A branch change shows the old and new row.
 Formatting-only edits are identified as having no authorization changes.
 First-time proposals show the complete rule without a replacement diff.
 Interactive `zondctl review` shows the full normalized rule in its own syntax
-above the approval choices; **view changes [c]** opens a replacement diff and
-**details [v]** opens the full proposal. Android leads with the replacement diff
+above the approval choices; **show diff [c]** (also accepting `diff`) opens a
+replacement diff without resolving the proposal, and **details [v]** opens the
+full proposal. Android leads with the replacement diff
 and offers **Full proposed rule**, including received source, normalized definition and YAML.
 JSON responses retain the complete proposal and review.
 

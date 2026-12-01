@@ -245,6 +245,7 @@ fn interactive_review_distinguishes_reusable_grants_from_one_time_approval() {
         "{text}"
     );
     assert!(!text.contains("\"bound\":"), "{text}");
+    assert!(!text.contains("show diff"), "{text}");
     master.write_all(b"a\n").unwrap();
     read_until(&mut master, b"Rule echo-rule: active.");
     let rules = env.request("exec", json!({"method":"rules"}));
@@ -255,7 +256,7 @@ fn interactive_review_distinguishes_reusable_grants_from_one_time_approval() {
 }
 
 #[test]
-fn interactive_replacement_review_shows_rule_syntax_with_changes_on_demand() {
+fn interactive_replacement_review_shows_rule_syntax_with_diff_on_demand() {
     use libzondtest::nix::pty::openpty;
     let env = TestEnv::new();
     let source = r#"type repo = choice(fields=(name, branch)) {
@@ -294,19 +295,26 @@ rule publish(r: repo) { run printf "%s:%s" "${r.name}" "${r.branch}" }"#;
         replacement["bound"]["rule"]
     );
     assert!(!text.contains("\"bound\":"), "{text}");
+    assert!(text.contains("show diff [c]"), "{text}");
     assert!(!text.contains("1 added, 0 removed, 0 changed."), "{text}");
-    master.write_all(b"c\n").unwrap();
-    let changes = String::from_utf8(read_until(&mut master, b"quit [q]: ")).unwrap();
-    assert!(
-        changes.contains("1 added, 0 removed, 0 changed.")
-            && changes.contains("futpib/EKA2L1")
-            && changes.contains("refs/heads/wasm-port"),
-        "{changes}"
-    );
-    assert!(
-        !changes.contains("snakes-telegram") && !changes.contains("futpib/zondd"),
-        "{changes}"
-    );
+    for answer in ["c\n", "diff\n"] {
+        master.write_all(answer.as_bytes()).unwrap();
+        let changes = String::from_utf8(read_until(&mut master, b"quit [q]: ")).unwrap();
+        assert!(
+            changes.contains("1 added, 0 removed, 0 changed.")
+                && changes.contains("futpib/EKA2L1")
+                && changes.contains("refs/heads/wasm-port"),
+            "{changes}"
+        );
+        assert!(
+            !changes.contains("snakes-telegram") && !changes.contains("futpib/zondd"),
+            "{changes}"
+        );
+    }
+    let rules = env.request("exec", json!({"method":"rules"}));
+    assert!(rules["rules"].as_array().unwrap().iter().any(|rule| {
+        rule["proposal"]["id"] == replacement["id"] && rule["status"] == "pending"
+    }));
     master.write_all(b"v\n").unwrap();
     let full = String::from_utf8(read_until(&mut master, b"quit [q]: ")).unwrap();
     assert!(

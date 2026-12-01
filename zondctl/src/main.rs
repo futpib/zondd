@@ -1017,7 +1017,7 @@ async fn review(cli: &Cli) -> Result<u8> {
             }
             println!("\n{}\n", terminal_text(source.unwrap_or(&proposal.source)));
             let changes = if proposal.replaces.is_some() {
-                "view changes [c], "
+                "show diff [c], "
             } else {
                 ""
             };
@@ -1037,7 +1037,7 @@ async fn review(cli: &Cli) -> Result<u8> {
                     "a" => break Some((true, Some(3600))),
                     "p" => break Some((true, None)),
                     "d" => break Some((false, None)),
-                    "c" if proposal.replaces.is_some() => {
+                    "c" | "diff" if proposal.replaces.is_some() => {
                         if let Some(comparison) = review.as_ref().and_then(|review| {
                             review
                                 .sections
