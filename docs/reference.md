@@ -238,7 +238,9 @@ stderr and errors, or `--json` for protocol events without human-readable notice
 Inspection and management commands print human-readable results by default,
 including when stdout is redirected or piped. `rules` shows numbered entries
 with state, expiry, IDs and native rule definitions; `permissions` gives a compact
-policy and rule summary. Queue, history, request, check and audit results use
+policy and rule summary. Both show active rules and pending proposals by default;
+use `rules --all` or `permissions --all` to include inactive rules. This filter
+also applies with `--json`. Queue, history, request, check and audit results use
 labelled fields. Interactive review details use the same readable format.
 Pass `--json` before the subcommand for structured output in scripts; the JSON
 event schemas are unchanged. `exec`, `invoke` and `follow` still pass through
@@ -412,9 +414,11 @@ zondctl --host alice@server --identity ~/.ssh/caller wait-rule PROPOSAL_ID
 
 `rules` and `permissions` expose the authenticated principal's definitions,
 parameter types, checks, destination templates, status,
-reason, and expiry. They include every live rule plus recent terminal proposals,
-up to 256 records, with live rules first. Other principals' proposals and rules
-are hidden. `check invoke` shows the resolved argv and destination and checks
+reason, and expiry. By default, they show active rules and pending proposals.
+Pass `--all` to include denied, expired, revoked, withdrawn and invalidated rules.
+The receiver returns up to 256 records, with live rules first; the CLI applies
+the default filter without changing the protocol. Other principals' proposals
+and rules are hidden. `check invoke` shows the resolved argv and destination and checks
 current filesystem preconditions without creating anything. Invalid parameters
 produce an explanation before any executable starts.
 The rules response has its own revision; `permissions` and `check` return
@@ -423,8 +427,8 @@ grant changes even when TOML is unchanged.
 
 Callers can use `zondctl withdraw ID` with their own command request ID or rule
 proposal ID. Pending rules leave the approval queue, and approved rules lose
-permission for future invocations. Both remain visible with status `withdrawn`;
-the rule name can then be proposed again. Already admitted invocations continue
+permission for future invocations. Both remain visible with `rules --all` and
+status `withdrawn`; the rule name can then be proposed again. Already admitted invocations continue
 unless their command request is withdrawn separately. Commands awaiting approval,
 waiting for capacity, or running (including background jobs) are cancelled using
 the existing process-group cleanup. Completed work cannot be undone or withdrawn.

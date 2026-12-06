@@ -112,8 +112,12 @@ enum Action {
     },
     /// Wait for your existing rule proposal to be approved or reach a final outcome.
     WaitRule { id: String },
-    /// Observe your rule definitions and pending, active, denied, expired or revoked state.
-    Rules,
+    /// List your active rules and pending proposals.
+    Rules {
+        /// Include denied, expired, revoked and other inactive rules.
+        #[arg(long)]
+        all: bool,
+    },
     /// Approve the exact reviewed rule for a chosen lifetime (admin only).
     ApproveRule {
         id: String,
@@ -139,7 +143,11 @@ enum Action {
     /// List named operations available to this caller.
     Operations,
     /// Inspect this caller's rules, named operations, approvals, and limits.
-    Permissions,
+    Permissions {
+        /// Include inactive rules in the permissions summary.
+        #[arg(long)]
+        all: bool,
+    },
     /// Evaluate a command or operation without executing or requesting approval.
     Check {
         #[command(subcommand)]
@@ -535,7 +543,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Action::WaitRule { id } => Request::WaitRule {
             proposal_id: id.clone(),
         },
-        Action::Rules => Request::Rules,
+        Action::Rules { .. } => Request::Rules,
         Action::ApproveRule {
             id,
             digest,
@@ -557,7 +565,7 @@ async fn run(cli: Cli) -> Result<u8> {
             grant_id: id.clone(),
         },
         Action::Operations => Request::ListOperations,
-        Action::Permissions => Request::Permissions {},
+        Action::Permissions { .. } => Request::Permissions {},
         Action::Check { input } => Request::Check {
             input: match input {
                 CheckAction::Exec { argv, cwd } => CheckInput::Run {
@@ -704,7 +712,7 @@ async fn run(cli: Cli) -> Result<u8> {
     // Keep the subscription alive while handling events and reconnecting.
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
-        let event = tokio::select! {
+        let mut event = tokio::select! {
             r = client.next() => {
                 if let Some(id) = &waiting_rule {
                     r.with_context(|| format!("waiting for rule {id}; resume with {}", cli.caller_command(&["wait-rule", id])))?
@@ -716,6 +724,19 @@ async fn run(cli: Cli) -> Result<u8> {
             },
             _ = interrupt.recv() => return Ok(130),
         };
+        if matches!(
+            cli.command,
+            Action::Rules { all: false } | Action::Permissions { all: false }
+        ) {
+            let rules = match &mut event {
+                Event::Rules { rules, .. } => Some(rules),
+                Event::Permissions { permissions } => Some(&mut permissions.rules),
+                _ => None,
+            };
+            if let Some(rules) = rules {
+                rules.retain(|rule| matches!(rule.status.as_str(), "active" | "pending"));
+            }
+        }
         if cli.json {
             println!("{}", serde_json::to_string(&event)?);
         }

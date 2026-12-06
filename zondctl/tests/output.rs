@@ -102,7 +102,8 @@ fn rule_lifecycle_shows_native_definitions_ids_and_lifetimes_without_internal_tr
     let waited = human(&env, &["--principal", "exec", "wait-rule", id]);
     assert!(waited.contains("State: active"));
     assert!(human(&env, &["revoke-rule", id]).contains(id));
-    assert!(human(&env, &["--principal", "exec", "rules"]).contains("[revoked]"));
+    assert!(human(&env, &["--principal", "exec", "rules"]).contains("No rules."));
+    assert!(human(&env, &["--principal", "exec", "rules", "--all"]).contains("[revoked]"));
     human(
         &env,
         &["--principal", "exec", "propose-rule", "--no-wait", source],
@@ -127,6 +128,57 @@ fn rule_lifecycle_shows_native_definitions_ids_and_lifetimes_without_internal_tr
         )
         .contains("State: denied")
     );
+    for name in ["current", "awaiting"] {
+        let source = format!("rule {name}(x: repository-name) {{ run printf '%s' \"$x\" }}");
+        let proposed = json_output(
+            &env,
+            &["--principal", "exec", "propose-rule", "--no-wait", &source],
+            "rule_proposed",
+        );
+        if name == "current" {
+            let p = &proposed["proposal"];
+            human(
+                &env,
+                &[
+                    "approve-rule",
+                    p["id"].as_str().unwrap(),
+                    "--digest",
+                    p["digest"].as_str().unwrap(),
+                    "--permanent",
+                ],
+            );
+        }
+    }
+    for command in ["rules", "permissions"] {
+        for all in [false, true] {
+            let mut args = vec!["--principal", "exec", command];
+            if all {
+                args.push("--all");
+            }
+            let rendered = human(&env, &args);
+            assert!(
+                rendered.contains("current") && rendered.contains("awaiting"),
+                "{rendered}"
+            );
+            assert_eq!(rendered.contains("readable"), all, "{rendered}");
+            let event = json_output(&env, &args, command);
+            let rules = if command == "permissions" {
+                &event["permissions"]["rules"]
+            } else {
+                &event["rules"]
+            };
+            let statuses: Vec<_> = rules
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["status"].as_str().unwrap())
+                .collect();
+            assert_eq!(statuses.len(), if all { 4 } else { 2 });
+            assert!(statuses.contains(&"active") && statuses.contains(&"pending"));
+            assert_eq!(statuses.contains(&"revoked"), all);
+            assert_eq!(statuses.contains(&"denied"), all);
+        }
+    }
 }
 
 #[test]

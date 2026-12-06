@@ -181,7 +181,8 @@ fn cli_proposes_observes_approves_invokes_and_revokes_rules() {
     );
     checked(env.cli().args(["revoke-rule", id]), 0);
     let rules = parse(checked(
-        env.cli().args(["--principal", "exec", "--json", "rules"]),
+        env.cli()
+            .args(["--principal", "exec", "--json", "rules", "--all"]),
         0,
     ));
     assert_eq!(rules["rules"][0]["status"], "revoked");
@@ -208,7 +209,8 @@ fn cli_proposes_observes_approves_invokes_and_revokes_rules() {
     );
     assert_eq!(
         parse(checked(
-            env.cli().args(["--principal", "exec", "--json", "rules"]),
+            env.cli()
+                .args(["--principal", "exec", "--json", "rules", "--all"]),
             0
         ))["rules"][0]["status"],
         "denied"
@@ -584,6 +586,26 @@ fn waiting_returns_failure_for_every_unsuccessful_proposal_outcome() {
         assert_eq!(result["rule"]["status"], outcome);
         assert_eq!(result["rule"]["proposal"], proposal);
         assert_eq!(caller.wait(Duration::from_secs(5)).code(), Some(126));
+        for command in ["rules", "permissions"] {
+            for all in [false, true] {
+                let mut cli = env.cli();
+                cli.args(["--principal", "exec", "--json", command]);
+                if all {
+                    cli.arg("--all");
+                }
+                let event = parse(checked(&mut cli, 0));
+                let rules = if command == "permissions" {
+                    &event["permissions"]["rules"]
+                } else {
+                    &event["rules"]
+                };
+                if all {
+                    assert_eq!(rules[0]["status"], outcome);
+                } else {
+                    assert_eq!(rules, &json!([]));
+                }
+            }
+        }
         assert_eq!(
             parse(checked(
                 env.cli().args([
