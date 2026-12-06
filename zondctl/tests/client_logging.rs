@@ -12,7 +12,7 @@ fn log(env: &TestEnv) -> String {
 fn control(env: &TestEnv, request: Value) -> Value {
     let mut process = Process::spawn(
         env.cli()
-            .args(["control", "--config"])
+            .args(["--json", "control", "--config"])
             .arg(&env.config)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped()),

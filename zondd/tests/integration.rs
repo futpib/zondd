@@ -245,7 +245,7 @@ fn runtime_and_sockets_are_private_to_the_daemon_user() {
         assert_eq!(meta.permissions().mode() & 0o777, mode);
     }
     // Approval uses the same user's default XDG socket, without --socket or sudo.
-    let result = checked(env.cli().arg("pending"), 0);
+    let result = checked(env.cli().args(["--json", "pending"]), 0);
     let event: libzondtest::serde_json::Value =
         libzondtest::serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(event["type"], "queue");
@@ -364,6 +364,7 @@ fn shipped_user_service_runs_and_executes_as_the_current_user() {
         Command::new(&env.ctl)
             .arg("--runtime-dir")
             .arg(&runtime)
+            .arg("--json")
             .arg("status"),
         0,
     );

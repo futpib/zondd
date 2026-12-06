@@ -263,9 +263,11 @@ The dependency is pinned by revision; tunnel and authentication implementations
 are not copied from slopd or iroh-ssh-android. Unlike slopd's separate Iroh endpoint
 allowlist, management authority here comes from the normal SSH account.
 
-The SSH session invokes `zondctl control` for each management request. No new
+The SSH session invokes `zondctl --json control` for each management request. No new
 network port, root service, or custom network authentication is required. The
 app intentionally has the same rights as that login's general-purpose shell.
+Update older app installations before upgrading to a helper that defaults to
+human-readable output; the explicit flag also works with older helpers.
 
 ## Build
 

@@ -66,7 +66,7 @@ while verified < 2:
         bundle = json.loads(target.read_text())
         # This driver checks the saved bytes. The phone's independently stored
         # checkpoint and rollback checks are exercised by the Android test.
-        result = subprocess.run([ctl, "verify-audit", str(target)], capture_output=True, text=True, check=True, timeout=15)
+        result = subprocess.run([ctl, "--json", "verify-audit", str(target)], capture_output=True, text=True, check=True, timeout=15)
         report = json.loads(result.stdout)
         assert report["signed_decisions"] >= 1, report
         assert bundle["range"]["through"] == report["checkpoint"]["sequence"]

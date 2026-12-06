@@ -7,7 +7,7 @@ use std::{io::Write, process::Stdio, time::Duration};
 fn control(env: &TestEnv, request: Value) -> Value {
     let mut child = Process::spawn(
         env.cli()
-            .arg("control")
+            .args(["--json", "control"])
             .arg("--config")
             .arg(&env.config)
             .stdin(Stdio::piped())
@@ -111,6 +111,7 @@ fn exported_audit_is_verified_locally_and_rejects_altered_bytes() {
         std::process::Command::new(env!("CARGO_BIN_EXE_zondctl"))
             .arg("--socket")
             .arg(dir.path().join("no-daemon.sock"))
+            .arg("--json")
             .arg("verify-audit")
             .arg(&file)
             .arg("--checkpoint")

@@ -439,13 +439,11 @@ fn rule_wait_notices_and_quiet_mode_preserve_results() {
         let mut stdout = String::new();
         output.rewind().unwrap();
         output.read_to_string(&mut stdout).unwrap();
-        let events: Vec<Value> = serde_json::Deserializer::from_str(&stdout)
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["proposal"], *proposal);
-        assert_eq!(events[1]["rule"]["status"], "active");
+        assert!(stdout.starts_with("Rule pending approval\n"), "{stdout}");
+        assert!(stdout.contains("State: active\n"), "{stdout}");
+        assert!(stdout.contains("rule echo-rule("), "{stdout}");
+        assert_eq!(stdout.matches(proposal["id"].as_str().unwrap()).count(), 2);
+        assert!(!stdout.contains("\"proposal\":"), "{stdout}");
         if quiet {
             let mut stderr = String::new();
             caller

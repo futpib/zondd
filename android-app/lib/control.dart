@@ -599,6 +599,7 @@ class SshControl
       '--runtime-dir',
       shellQuote(profile.runtime),
     ],
+    '--json',
     'control',
     if (profile.config.isNotEmpty) ...['--config', shellQuote(profile.config)],
   ].join(' ');

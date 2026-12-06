@@ -381,7 +381,7 @@ fn real_pre_negotiation_binaries_fail_clearly_in_both_directions_and_at_the_brid
     let mut control = Process::spawn(
         ssh.env
             .cli()
-            .arg("control")
+            .args(["--json", "control"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped()),
     );

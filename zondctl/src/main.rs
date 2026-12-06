@@ -2,6 +2,7 @@ mod authorize;
 mod connections;
 mod control;
 mod credential_adapter;
+mod output;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -42,7 +43,7 @@ struct Cli {
     /// Runtime directory for the current user's local approval socket.
     #[arg(long, default_value_os_t = libzond::paths::runtime_dir())]
     runtime_dir: PathBuf,
-    /// Print protocol events as JSON instead of command output.
+    /// Print JSON instead of human-readable results or command output.
     #[arg(long)]
     json: bool,
     /// Suppress receiver and lifecycle notices; command stderr and errors remain visible.
@@ -192,7 +193,7 @@ enum Action {
         #[arg(long)]
         query: Option<String>,
     },
-    /// Trusted management JSON over stdio; invoke through a normal SSH login.
+    /// Trusted management over stdio; use --json for protocol responses.
     Control {
         #[arg(long, default_value_os_t = libzond::paths::config_path())]
         config: PathBuf,
@@ -374,7 +375,11 @@ async fn run(cli: Cli) -> Result<u8> {
             })
             .transpose()?;
         let result = libzond::audit::verify_export(&bundle, anchor.as_ref())?;
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        if cli.json {
+            println!("{}", serde_json::to_string(&result)?);
+        } else {
+            print!("{}", output::details("Audit export verified", &result)?);
+        }
         return Ok(0);
     }
     if let Action::CredentialAdapter(options) = &cli.command {
@@ -474,7 +479,7 @@ async fn run(cli: Cli) -> Result<u8> {
             cli.host.is_none() && cli.socket.is_none() && cli.principal.is_none(),
             "control runs locally; invoke it through a normal SSH exec channel"
         );
-        return control::run(&cli.runtime_dir, config).await;
+        return control::run(&cli.runtime_dir, config, cli.json).await;
     }
     if matches!(cli.command, Action::Review) {
         ensure!(cli.host.is_none(), "review requires the local admin socket");
@@ -717,10 +722,10 @@ async fn run(cli: Cli) -> Result<u8> {
         match event {
             Event::RuleProposed { proposal } => {
                 if !cli.json {
-                    println!(
+                    print!(
                         "{}",
-                        serde_json::to_string_pretty(&Event::RuleProposed {
-                            proposal: proposal.clone(),
+                        output::event(&Event::RuleProposed {
+                            proposal: proposal.clone()
                         })?
                     );
                 }
@@ -771,10 +776,7 @@ async fn run(cli: Cli) -> Result<u8> {
                             rule.proposal.id, rule.status, rule.reason
                         );
                     }
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&Event::RuleResolved { rule })?
-                    );
+                    print!("{}", output::event(&Event::RuleResolved { rule })?);
                 }
                 return Ok(if active { 0 } else { 126 });
             }
@@ -894,7 +896,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 return Ok(0);
             }
             Event::Job { request } => {
-                if !cli.json && (cli.notices() || matches!(cli.command, Action::Job { .. })) {
+                if !cli.json && matches!(cli.command, Action::Job { .. }) {
+                    print!(
+                        "{}",
+                        output::event(&Event::Job {
+                            request: request.clone()
+                        })?
+                    );
+                } else if cli.notices() {
                     eprintln!(
                         "Job {}: {} ({})",
                         request.request_id, request.status, request.reason
@@ -931,7 +940,7 @@ async fn run(cli: Cli) -> Result<u8> {
             }
             other => {
                 if !cli.json {
-                    println!("{}", serde_json::to_string_pretty(&other)?);
+                    output::print(&other, false)?;
                 }
                 return Ok(0);
             }
@@ -1052,16 +1061,10 @@ async fn review(cli: &Cli) -> Result<u8> {
                                 }
                             }
                         } else {
-                            println!(
-                                "{}",
-                                terminal_text(&serde_json::to_string_pretty(&proposal)?)
-                            );
+                            print!("{}", output::proposal_details(&proposal)?);
                         }
                     }
-                    "v" => println!(
-                        "{}",
-                        terminal_text(&serde_json::to_string_pretty(&proposal)?)
-                    ),
+                    "v" => print!("{}", output::proposal_details(&proposal)?),
                     "q" | "" => return Ok(0),
                     _ => break None,
                 }
@@ -1088,14 +1091,14 @@ async fn review(cli: &Cli) -> Result<u8> {
                     terminal_text(&rule.status)
                 );
             } else {
-                println!("{}", serde_json::to_string(&event)?);
+                output::print(&event, cli.json)?;
             }
         }
         for request in requests {
-            // JSON escapes terminal control sequences and makes argv boundaries visible.
-            println!("{}", serde_json::to_string_pretty(&request)?);
-            if request.sudo_password {
-                println!("Approval permits sudo password prompts and privileged child processes.");
+            if cli.json {
+                println!("{}", serde_json::to_string(&request)?);
+            } else {
+                print!("{}", output::pending(&request));
             }
             print!("Approve once [a], deny [d], skip [s], quit [q]: ");
             std::io::stdout().flush()?;
@@ -1119,10 +1122,14 @@ async fn review(cli: &Cli) -> Result<u8> {
                     approve,
                 })
                 .await?;
-            println!("{}", serde_json::to_string(&event)?);
+            output::print(&event, cli.json)?;
         }
         for challenge in credentials {
-            println!("{}", serde_json::to_string_pretty(&challenge)?);
+            if cli.json {
+                println!("{}", serde_json::to_string(&challenge)?);
+            } else {
+                print!("{}", output::details("Password prompt", &challenge)?);
+            }
             print!("Provide sudo password [p], reject [d], skip [s], quit [q]: ");
             std::io::stdout().flush()?;
             let answer = tokio::task::spawn_blocking(|| -> std::io::Result<String> {
@@ -1146,7 +1153,7 @@ async fn review(cli: &Cli) -> Result<u8> {
                     password,
                 })
                 .await?;
-            println!("{}", serde_json::to_string(&event)?);
+            output::print(&event, cli.json)?;
         }
         for challenge in interactions {
             show_interaction(&challenge);
@@ -1159,7 +1166,11 @@ async fn review(cli: &Cli) -> Result<u8> {
                 "d" => None,
                 "q" | "" => return Ok(0),
                 "v" => {
-                    println!("{}", serde_json::to_string_pretty(&challenge)?);
+                    if cli.json {
+                        println!("{}", serde_json::to_string(&challenge)?);
+                    } else {
+                        print!("{}", output::details("Application form", &challenge)?);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -1172,7 +1183,7 @@ async fn review(cli: &Cli) -> Result<u8> {
                     values,
                 })
                 .await?;
-            println!("{}", serde_json::to_string(&event)?);
+            output::print(&event, cli.json)?;
         }
     }
 }
@@ -1200,17 +1211,7 @@ fn show_interaction(challenge: &libzond::interaction::Challenge) {
         "Permitted provider origin: {}",
         terminal_text(&challenge.provider_origin)
     );
-    if let Some(context) = challenge.context.as_object() {
-        for (key, value) in context {
-            let value = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
-            println!("  {}: {}", terminal_text(key), terminal_text(&value));
-        }
-    } else if !challenge.context.is_null() {
-        println!("Context: {}", terminal_text(&challenge.context.to_string()));
-    }
+    print!("{}", output::context(&challenge.context));
     println!("\n{}", terminal_text(&challenge.prompt));
 }
 

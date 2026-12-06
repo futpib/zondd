@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use libzond::{
-    Request, SecretString,
+    Event, Request, SecretString,
     config::{Config, revision},
 };
 use libzondctl::Client;
@@ -99,8 +99,8 @@ fn include_reads() -> bool {
     true
 }
 
-/// One bounded request per process. Errors are JSON too; no TTY or root needed.
-pub async fn run(runtime: &Path, config: &Path) -> Result<u8> {
+/// One bounded JSON request per process; no TTY or root needed.
+pub async fn run(runtime: &Path, config: &Path, json: bool) -> Result<u8> {
     // Read before starting async work: unlike tokio stdin, this leaves no blocked worker
     // behind when an SSH client keeps stdin open after its complete request.
     let mut line = zeroize::Zeroizing::new(Vec::new());
@@ -148,7 +148,25 @@ pub async fn run(runtime: &Path, config: &Path) -> Result<u8> {
             125,
         ),
     };
-    println!("{response}");
+    if json {
+        println!("{response}");
+    } else if code == 0 {
+        if let Ok(event) = serde_json::from_value::<Event>(response["result"].clone()) {
+            super::output::print(&event, false)?;
+        } else {
+            print!("{}", super::output::details("Result", &response["result"])?);
+        }
+    } else {
+        super::output::print(
+            &Event::Error {
+                message: response["error"]
+                    .as_str()
+                    .unwrap_or("control request failed")
+                    .into(),
+            },
+            false,
+        )?;
+    }
     Ok(code)
 }
 

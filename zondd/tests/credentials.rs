@@ -256,7 +256,7 @@ fn named_operation_prompts_twice_without_persisting_the_password() {
     let mut control = Command::new(&env.ctl)
         .arg("--runtime-dir")
         .arg(&env.runtime)
-        .arg("control")
+        .args(["--json", "control"])
         .arg("--config")
         .arg(&env.config)
         .stdin(Stdio::piped())

@@ -548,7 +548,7 @@ fn trusted_management_uses_normal_ssh_over_both_transports() {
                     .arg(format!("{}@127.0.0.1", ssh.env.user.name));
             }
             cmd.arg(format!(
-                "{} --runtime-dir {} control --config {}",
+                "{} --runtime-dir {} --json control --config {}",
                 ssh.env.ctl.display(),
                 ssh.env.runtime.display(),
                 ssh.env.config.display()

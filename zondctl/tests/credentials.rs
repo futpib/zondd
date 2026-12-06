@@ -122,7 +122,7 @@ fn credential_and_review_display_the_selected_prompt_without_echoing_passwords()
                 .contains(LocalFlags::ECHO)
         });
         writeln!(terminal.master, "{password}").unwrap();
-        let response = read_until(&mut terminal.master, b"credential_answered");
+        let response = read_until(&mut terminal.master, b"Answered challenge:");
         assert!(!String::from_utf8_lossy(&response).contains(password));
         if !review {
             assert_eq!(terminal.exit_code(), 0);
@@ -198,7 +198,7 @@ fn application_forms_accept_menu_numbers_and_retry_only_invalid_fields_privately
             } else {
                 shown.extend(terminal.answer(b"Choose 1-1 (Enter skips): ", ""));
             }
-            shown.extend(read_until(&mut terminal.master, b"credential_answered"));
+            shown.extend(read_until(&mut terminal.master, b"Answered challenge:"));
             assert!(!shown.contains(&0x1b), "terminal control sequence was emitted");
             let shown = String::from_utf8(shown).unwrap();
             assert!(shown.contains("[3]"));

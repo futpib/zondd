@@ -235,6 +235,16 @@ final exit code or signal. Command stdout remains suitable for pipes. Use
 `--quiet` before the subcommand to suppress notices while retaining command
 stderr and errors, or `--json` for protocol events without human-readable notices.
 
+Inspection and management commands print human-readable results by default,
+including when stdout is redirected or piped. `rules` shows numbered entries
+with state, expiry, IDs and native rule definitions; `permissions` gives a compact
+policy and rule summary. Queue, history, request, check and audit results use
+labelled fields. Interactive review details use the same readable format.
+Pass `--json` before the subcommand for structured output in scripts; the JSON
+event schemas are unchanged. `exec`, `invoke` and `follow` still pass through
+the executed program's stdout and stderr. `control` also defaults to readable
+results; callers of its JSON-over-stdio protocol must pass `--json` explicitly.
+
 `request REQUEST_ID` shows your principal's request and its action history;
 `job REQUEST_ID` shows its current or final state. On older receivers that
 require admin access for `request`, the CLI suggests the equivalent `job` command.
@@ -974,14 +984,14 @@ key ordinary SSH access, without a forced caller command. It can review and
 approve/reject requests, read/validate/save/apply policy, and start/stop/restart the
 systemd user service. SSH host keys are verified on both transports.
 
-The app invokes `zondctl control` through SSH exec. This helper exposes trusted
+The app invokes `zondctl --json control` through SSH exec. This helper exposes trusted
 management on stdin/stdout and talks to the local admin socket; it does not add
 another daemon listener or a separate Iroh identity allowlist. It works locally
 as well:
 
 ```sh
-printf '%s\n' '{"version":1,"method":"pending"}' | zondctl control
-printf '%s\n' '{"version":1,"method":"pending"}' | ssh alice@server zondctl control
+printf '%s\n' '{"version":1,"method":"pending"}' | zondctl --json control
+printf '%s\n' '{"version":1,"method":"pending"}' | ssh alice@server zondctl --json control
 ```
 
 One newline-terminated JSON request per process, with `version: 1` and `method`.
@@ -1013,7 +1023,9 @@ without requiring stdin EOF. Methods:
   for `zondd.service`. Restarting applies saved policy and cancels active work.
 
 Control requests are limited to 1 MiB; configuration content to 512 KiB.
-`zondctl --runtime-dir PATH control --config FILE` supports custom installations.
+`zondctl --runtime-dir PATH --json control --config FILE` supports custom installations.
+Update older app/controller installations to pass `--json` before upgrading the
+helper. The flag also works with older helpers; the response schema is unchanged.
 Service actions always operate on the installed `zondd.service`; a custom config
 path does not change that unit's ExecStart. Reload always reads the daemon's
 startup config path and checks the supplied revision. Saving alone leaves the
@@ -1181,7 +1193,7 @@ change to required behavior needs a new command protocol.
 The handshake has a ten-second deadline and a 64 KiB frame limit. After a
 successful handshake, requests use the stable version-1 envelope below. This
 envelope version is independent of the negotiated command schema. The Android
-`zondctl control` JSON protocol and the credential-recipient socket retain their
+`zondctl --json control` JSON protocol and the credential-recipient socket retain their
 separate version-1 formats; the control helper negotiates its daemon connection.
 
 ```json

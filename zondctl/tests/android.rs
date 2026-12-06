@@ -73,7 +73,7 @@ fn android_management_over_ssh_and_iroh() {
             .arg(&ssh.env.ctl)
             .arg("--runtime-dir")
             .arg(&ssh.env.runtime)
-            .arg("control")
+            .args(["--json", "control"])
             .arg("--config")
             .arg(&ssh.env.config),
         "authentication",
