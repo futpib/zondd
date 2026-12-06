@@ -9,6 +9,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod retention;
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -176,6 +178,39 @@ impl History {
         Self::checkpoint_from(&tx)
     }
 
+    fn retained_after_from(db: &Connection) -> Result<audit::Checkpoint> {
+        let head = Self::checkpoint_from(db)?;
+        let saved: Option<String> = db
+            .query_row(
+                "SELECT value FROM audit_meta WHERE key='retained_after'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let boundary = saved
+            .map(|v| serde_json::from_str::<audit::Checkpoint>(&v))
+            .transpose()?
+            .unwrap_or_else(|| audit::Checkpoint {
+                hash: audit::genesis(&head.log_id),
+                log_id: head.log_id.clone(),
+                sequence: 0,
+            });
+        ensure!(
+            boundary.log_id == head.log_id && boundary.sequence <= head.sequence,
+            "invalid audit retention boundary"
+        );
+        audit::unhex::<32>(&boundary.hash)?;
+        ensure!(
+            boundary.sequence != 0 || boundary.hash == audit::genesis(&head.log_id),
+            "invalid audit genesis"
+        );
+        Ok(boundary)
+    }
+
+    pub fn retained_after(&self) -> Result<audit::Checkpoint> {
+        Self::retained_after_from(&self.0)
+    }
+
     pub fn legacy_through_sequence(&self) -> Result<u64> {
         let value: String = self.0.query_row(
             "SELECT value FROM audit_meta WHERE key='legacy_through_sequence'",
@@ -189,8 +224,9 @@ impl History {
         let tx = self.0.unchecked_transaction()?;
         let checkpoint = Self::checkpoint_from(&tx)?;
         let legacy = self.legacy_through_sequence()?;
-        let mut previous = audit::genesis(&checkpoint.log_id);
-        let mut sequence = 0;
+        let boundary = Self::retained_after_from(&tx)?;
+        let mut previous = boundary.hash;
+        let mut sequence = boundary.sequence;
         let mut statement = tx.prepare("SELECT sequence,time,request_id,action,detail,category,previous_hash,hash,hash_payload FROM actions ORDER BY sequence")?;
         for row in statement.query_map([], Self::action_row)? {
             let row = row?;
@@ -221,6 +257,10 @@ impl History {
 
     pub fn audit_page(&self, after: u64, through: u64, limit: usize) -> Result<Vec<ActionRecord>> {
         ensure!(
+            after >= self.retained_after()?.sequence,
+            "audit history before the retention boundary has expired; refresh the snapshot"
+        );
+        ensure!(
             after <= through && through <= self.checkpoint()?.sequence,
             "invalid audit snapshot range"
         );
@@ -248,8 +288,15 @@ impl History {
                 &self.0,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            let boundary = Self::retained_after_from(&tx)?;
+            ensure!(
+                proof.checkpoint.sequence >= boundary.sequence,
+                "signed audit checkpoint has expired; refresh retained history"
+            );
             let observed_hash = if proof.checkpoint.sequence == 0 {
                 audit::genesis(&checkpoint.log_id)
+            } else if proof.checkpoint.sequence == boundary.sequence {
+                boundary.hash
             } else {
                 tx.query_row(
                     "SELECT hash FROM actions WHERE sequence=?1",
@@ -303,7 +350,7 @@ impl History {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS rule_states(id TEXT PRIMARY KEY, principal TEXT NOT NULL, status TEXT NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS requests(sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, record TEXT NOT NULL, result TEXT);
             CREATE TABLE IF NOT EXISTS actions(sequence INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, request_id TEXT, action TEXT NOT NULL, detail TEXT NOT NULL);

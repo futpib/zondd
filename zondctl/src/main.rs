@@ -386,7 +386,12 @@ async fn run(cli: Cli) -> Result<u8> {
         if cli.json {
             println!("{}", serde_json::to_string(&result)?);
         } else {
-            print!("{}", output::details("Audit export verified", &result)?);
+            let title = if result.retained_after.sequence == 0 {
+                "Audit export verified"
+            } else {
+                "Retained audit history verified"
+            };
+            print!("{}", output::details(title, &result)?);
         }
         return Ok(0);
     }

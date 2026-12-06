@@ -24,12 +24,26 @@ pub struct Config {
     pub approvals: Approvals,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub retention: Retention,
     #[serde(default = "default_principals")]
     pub principals: BTreeMap<String, Principal>,
     #[serde(default)]
     pub operations: BTreeMap<String, Operation>,
     #[serde(default)]
     pub credential_recipients: BTreeMap<String, crate::credential::RecipientConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retention {
+    pub days: u64,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self { days: 30 }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -166,6 +180,10 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=36500).contains(&self.retention.days),
+            "retention days must be 1..36500"
+        );
         ensure!(
             self.credential_recipients.len() <= 16,
             "at most 16 credential recipients"

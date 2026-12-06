@@ -128,7 +128,11 @@ class AuditControl implements ControlApi, AuditPeer {
         return {
           'checkpoint': copy(bundle['checkpoint'] as Map<String, dynamic>),
           'legacy_through_sequence': bundle['legacy_through_sequence'],
-          'chain_version': 1,
+          'chain_version': bundle['retained_after'] == null ? 1 : 2,
+          if (bundle['retained_after'] != null)
+            'retained_after': copy(
+              bundle['retained_after'] as Map<String, dynamic>,
+            ),
           'daemon_online': online,
         };
       case 'audit_page':
@@ -209,6 +213,162 @@ class AuditControl implements ControlApi, AuditPeer {
 }
 
 void main() {
+  test(
+    'device receipt cleanup uses the configured period before new signatures',
+    () async {
+      final storage = MemoryAuditStorage();
+      final device = AuditDevice(storage);
+      await device.sign('receipt-retention', auditFixture()['checkpoint'], {
+        'method': 'revoke_rule',
+        'grant_id': 'old',
+      });
+      final key = 'audit:receipts:receipt-retention';
+      final receipts = jsonDecode(storage.values[key]!) as List;
+      receipts.single['created_unix_ms'] = DateTime.now()
+          .subtract(const Duration(days: 8))
+          .millisecondsSinceEpoch;
+      storage.values[key] = jsonEncode(receipts);
+      expect(
+        await device.receipts('receipt-retention', retentionDays: 30),
+        hasLength(1),
+      );
+      await device.sign('receipt-retention', auditFixture()['checkpoint'], {
+        'method': 'revoke_rule',
+        'grant_id': 'new',
+      }, retentionDays: 7);
+      final retained = await device.receipts(
+        'receipt-retention',
+        retentionDays: 7,
+      );
+      expect(retained, hasLength(1));
+      expect(
+        jsonDecode(retained.single['proof']['payload'])['request']['grant_id'],
+        'new',
+      );
+    },
+  );
+
+  Map<String, dynamic> retainedFixture() {
+    final bundle = auditFixture();
+    final rows = bundle['events'] as List;
+    final boundary = rows[1] as Map;
+    bundle['retained_after'] = {
+      'log_id': bundle['checkpoint']['log_id'],
+      'sequence': boundary['sequence'],
+      'hash': boundary['hash'],
+    };
+    rows.removeRange(0, 2);
+    return bundle;
+  }
+
+  test(
+    'retention preserves current checkpoints and marks unavailable prehistory',
+    () async {
+      final storage = MemoryAuditStorage();
+      final api = AuditControl(auditFixture(), storage, 'retained');
+      await api.historyVerifier.sync();
+      api.bundle = retainedFixture();
+      await api.historyVerifier.sync();
+      expect(api.historyVerifier.events.keys, [3, 4, 5, 6]);
+      expect(api.historyVerifier.retainedAfter!['sequence'], 2);
+      final exported = await api.historyVerifier.export(AuditDevice(storage));
+      expect(exported['version'], 2);
+      expect(exported['range']['after'], 2);
+      expect(exported['events'], hasLength(4));
+      api.bundle['events'][0]['detail']['proof']['signature'] = '00' * 64;
+      final reconnected = AuditControl(api.bundle, storage, 'retained');
+      await expectLater(
+        reconnected.historyVerifier.sync(),
+        throwsA(isA<StateError>()),
+      );
+    },
+  );
+
+  testWidgets('an open history page drops rows when retention advances', (
+    tester,
+  ) async {
+    final api = AuditControl(
+      auditFixture(),
+      MemoryAuditStorage(),
+      'retention-refresh',
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(body: HistoryPage(api: api)),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Activity'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Group related events'));
+    await tester.pumpAndSettle();
+    final page = tester.state<HistoryPageState>(find.byType(HistoryPage));
+    expect(page.rows.map((row) => row['sequence']), containsAll([1, 2]));
+    api.bundle = retainedFixture();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(page.rows.map((row) => row['sequence']), [6, 5, 4, 3]);
+    expect(
+      find.textContaining('Activity matches phone checkpoint'),
+      findsOneWidget,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'expired checkpoint requires explicit trust and cancellation preserves it',
+    (tester) async {
+      final storage = MemoryAuditStorage();
+      final bundle = retainedFixture();
+      final old = auditFixture()['events'][0];
+      final saved = jsonEncode({
+        'checkpoint': {
+          'log_id': bundle['checkpoint']['log_id'],
+          'sequence': 1,
+          'hash': old['hash'],
+        },
+        'legacy_through_sequence': 0,
+      });
+      storage.values['audit:checkpoint:expired-ui'] = saved;
+      final api = AuditControl(bundle, storage, 'expired-ui');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: HistoryPage(api: api)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Trust retained history'), findsOneWidget);
+      expect(storage.values['audit:checkpoint:expired-ui'], saved);
+      await tester.tap(find.text('Trust retained history'));
+      await tester.pumpAndSettle();
+      expect(find.text('Trust retained history?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(storage.values['audit:checkpoint:expired-ui'], saved);
+      await tester.tap(find.text('Trust retained history'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(FilledButton, 'Trust retained history'),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('Activity matches phone checkpoint'),
+        findsOneWidget,
+      );
+      expect(
+        jsonDecode(
+          storage.values['audit:checkpoint:expired-ui']!,
+        )['checkpoint']['sequence'],
+        6,
+      );
+      expect(
+        find.textContaining('Verification covers retained history only'),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   test('strict signature checks reject weak keys, weak R and unreduced S', () {
     final vectors = jsonDecode(
       File('../testdata/audit-ed25519-strict.json').readAsStringSync(),

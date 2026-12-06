@@ -450,6 +450,10 @@ pub enum Event {
     },
     AuditSnapshot {
         checkpoint: audit::Checkpoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_after: Option<audit::Checkpoint>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retention_days: Option<u64>,
         legacy_through_sequence: u64,
         chain_version: u32,
     },

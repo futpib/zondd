@@ -256,8 +256,11 @@ pub fn routine_read(request: &crate::Request) -> bool {
 #[derive(Debug, Serialize)]
 pub struct Verification {
     pub checkpoint: Checkpoint,
+    pub retained_after: Checkpoint,
     pub legacy_through_sequence: u64,
     pub signed_decisions: usize,
+    pub signed_checkpoints_before_retention: usize,
+    pub device_receipts_before_retention: usize,
     pub device_receipts_not_recorded: usize,
     pub external_checkpoint_matched: bool,
 }
@@ -278,23 +281,45 @@ pub fn verify_event(log_id: &str, row: &crate::ActionRecord) -> Result<()> {
 pub fn verify_export(bundle: &Value, anchor: Option<&Checkpoint>) -> Result<Verification> {
     use std::collections::BTreeMap;
     ensure!(
-        bundle["format"] == "zondd-audit-export" && bundle["version"] == VERSION,
+        bundle["format"] == "zondd-audit-export"
+            && matches!(bundle["version"].as_u64(), Some(1 | 2)),
         "unsupported audit export"
     );
     let checkpoint: Checkpoint = serde_json::from_value(bundle["checkpoint"].clone())?;
+    let boundary: Checkpoint = if bundle["version"] == 2 {
+        serde_json::from_value(bundle["retained_after"].clone())
+            .context("missing retention boundary")?
+    } else {
+        Checkpoint {
+            log_id: checkpoint.log_id.clone(),
+            sequence: 0,
+            hash: genesis(&checkpoint.log_id),
+        }
+    };
+    ensure!(
+        boundary.log_id == checkpoint.log_id && boundary.sequence <= checkpoint.sequence,
+        "invalid retention boundary"
+    );
+    unhex::<32>(&boundary.hash)?;
+    ensure!(
+        boundary.sequence != 0 || boundary.hash == genesis(&checkpoint.log_id),
+        "invalid genesis checkpoint"
+    );
     let legacy = bundle["legacy_through_sequence"]
         .as_u64()
         .context("missing migration boundary")?;
     ensure!(legacy <= checkpoint.sequence, "invalid migration boundary");
     ensure!(
-        bundle["range"]["after"] == 0 && bundle["range"]["through"] == checkpoint.sequence,
+        bundle["range"]["after"] == boundary.sequence
+            && bundle["range"]["through"] == checkpoint.sequence,
         "export is not a complete range"
     );
     let rows: Vec<crate::ActionRecord> = serde_json::from_value(bundle["events"].clone())?;
-    let mut hashes = BTreeMap::from([(0, genesis(&checkpoint.log_id))]);
+    let mut hashes = BTreeMap::from([(boundary.sequence, boundary.hash.clone())]);
     let mut receipts: BTreeMap<(String, String), Value> = BTreeMap::new();
-    let mut previous = genesis(&checkpoint.log_id);
-    let mut sequence = 0;
+    let mut previous = boundary.hash.clone();
+    let mut sequence = boundary.sequence;
+    let mut prior = 0;
     for row in rows {
         ensure!(
             row.sequence > sequence
@@ -307,11 +332,15 @@ pub fn verify_export(bundle: &Value, anchor: Option<&Checkpoint>) -> Result<Veri
         if row.action == "signed_decision" {
             let proof: ActorProof = serde_json::from_value(row.detail["proof"].clone())?;
             let fingerprint = proof.verify(&checkpoint.log_id, &row.detail["request"])?;
-            ensure!(
-                hashes.get(&proof.checkpoint.sequence) == Some(&proof.checkpoint.hash),
-                "signed decision checkpoint changed at event {}",
-                row.sequence
-            );
+            if proof.checkpoint.sequence < boundary.sequence {
+                prior += 1;
+            } else {
+                ensure!(
+                    hashes.get(&proof.checkpoint.sequence) == Some(&proof.checkpoint.hash),
+                    "signed decision checkpoint changed at event {}",
+                    row.sequence
+                );
+            }
             ensure!(
                 row.detail["actor"]["device_signing_key"] == fingerprint
                     && row.detail["actor"]["receipt_id"] == proof.nonce
@@ -374,12 +403,17 @@ pub fn verify_export(bundle: &Value, anchor: Option<&Checkpoint>) -> Result<Veri
     );
     if let Some(anchor) = anchor {
         ensure!(
+            anchor.sequence >= boundary.sequence,
+            "independent checkpoint predates retained history; continuity cannot be verified"
+        );
+        ensure!(
             anchor.log_id == checkpoint.log_id
                 && hashes.get(&anchor.sequence) == Some(&anchor.hash),
             "export no longer matches independent checkpoint"
         );
     }
     let mut missing = 0;
+    let mut expired = 0;
     for local in bundle["device_receipts"]
         .as_array()
         .context("missing device receipts")?
@@ -387,6 +421,10 @@ pub fn verify_export(bundle: &Value, anchor: Option<&Checkpoint>) -> Result<Veri
         let proof: ActorProof = serde_json::from_value(local["proof"].clone())?;
         let payload: Value = serde_json::from_str(&proof.payload)?;
         let fingerprint = proof.verify(&checkpoint.log_id, &payload["request"])?;
+        if proof.checkpoint.sequence < boundary.sequence {
+            expired += 1;
+            continue;
+        }
         ensure!(
             hashes.get(&proof.checkpoint.sequence) == Some(&proof.checkpoint.hash),
             "local decision checkpoint changed"
@@ -397,8 +435,11 @@ pub fn verify_export(bundle: &Value, anchor: Option<&Checkpoint>) -> Result<Veri
     }
     Ok(Verification {
         checkpoint,
+        retained_after: boundary,
         legacy_through_sequence: legacy,
         signed_decisions: receipts.len(),
+        signed_checkpoints_before_retention: prior,
+        device_receipts_before_retention: expired,
         device_receipts_not_recorded: missing,
         external_checkpoint_matched: anchor.is_some(),
     })

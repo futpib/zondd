@@ -377,6 +377,10 @@ pub async fn serve(config: Config, config_path: PathBuf, revision: String) -> Re
     history.daemon_started(&config_path)?;
     let mut rules = Rules::load(&mut history)?;
     rules.refresh(&config, &revision, &mut history)?;
+    let pruned = history.prune(now().saturating_sub(config.retention.days * 86_400_000))?;
+    if pruned.rules + pruned.requests + pruned.actions > 0 {
+        history.reclaim()?;
+    }
     let state = Arc::new(State {
         active: Mutex::new(Active {
             config: Arc::new(config),
@@ -416,8 +420,24 @@ pub async fn serve(config: Config, config_path: PathBuf, revision: String) -> Re
     tracing::info!(runtime = %config.runtime_dir.display(), "zondd ready");
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let sweep_period = Duration::from_secs(3600);
+    let mut retention = tokio::time::interval_at(Instant::now() + sweep_period, sweep_period);
+    retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
         tokio::select! {
+            _ = retention.tick() => {
+                let result = (|| -> Result<()> {
+                    let mut active = state.active.lock().unwrap();
+                    refresh_rules(&mut active)?;
+                    let cutoff = now().saturating_sub(active.config.retention.days * 86_400_000);
+                    let pruned = active.history.prune(cutoff)?;
+                    if pruned.rules + pruned.requests + pruned.actions > 0 {
+                        active.history.reclaim()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result { tracing::error!(%error, "history retention failed"); }
+            }
             r = tokio::signal::ctrl_c() => break r.map_err(anyhow::Error::from),
             _ = terminate.recv() => break Ok(()),
             _ = hangup.recv() => {
@@ -2071,10 +2091,13 @@ async fn admin_request(state: &State, request: Request, actor: serde_json::Value
         }
         Request::AuditSnapshot => {
             let active = state.active.lock().unwrap();
+            let boundary = active.history.retained_after()?;
             Ok(Event::AuditSnapshot {
                 checkpoint: active.history.checkpoint()?,
+                retained_after: Some(boundary.clone()),
+                retention_days: Some(active.config.retention.days),
                 legacy_through_sequence: active.history.legacy_through_sequence()?,
-                chain_version: libzond::audit::VERSION,
+                chain_version: if boundary.sequence == 0 { 1 } else { 2 },
             })
         }
         Request::AuditPage {

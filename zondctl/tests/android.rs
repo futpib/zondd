@@ -38,6 +38,16 @@ fn android_management_over_ssh_and_iroh() {
         writeln!(authorized, "{}", key.trim()).unwrap();
     }
     ssh.env.stop_daemon();
+    let expired_checkpoint = (std::env::var("ZONDD_ANDROID_TEST").as_deref()
+        == Ok("integration_test/retention_test.dart"))
+    .then(|| {
+        let mut history = libzond::history::History::open(&ssh.env.config).unwrap();
+        history.audit(None, "retention_fixture", json!({})).unwrap();
+        let old = history.checkpoint().unwrap();
+        history.audit(None, "later_fixture", json!({})).unwrap();
+        history.prune(libzond::history::now() + 1).unwrap();
+        old
+    });
     if let Ok(path) = std::env::var("ZONDD_ANDROID_HISTORY_FIXTURE") {
         fs::copy(path, ssh.env.config.with_extension("history.sqlite3"))
             .expect("copy retained audit history fixture");
@@ -102,6 +112,7 @@ fn android_management_over_ssh_and_iroh() {
         .unwrap()
         .to_owned();
     let mut fixture = json!({
+        "expiredCheckpoint":expired_checkpoint,
         "host":"10.0.2.2", "port":ssh.port, "endpoint":endpoint,
         "authPort":auth_port, "authEndpoint":auth_endpoint,
         "user":ssh.env.user.name, "runtime":ssh.env.runtime, "config":ssh.env.config,
@@ -121,7 +132,7 @@ fn android_management_over_ssh_and_iroh() {
                 Command::new(std::env::var("PYTHON").unwrap_or_else(|_| "python3".into()))
                     .args([
                         "-c",
-                        "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as db:\n db.executescript('DELETE FROM actions; DELETE FROM audit_meta; DELETE FROM audit_receipts; DELETE FROM sqlite_sequence WHERE name=\"actions\";')\n db.executemany('INSERT INTO actions(time,request_id,action,detail) VALUES (0,NULL,\"daemon_stopped\",\"{}\")', [()] * 207493)\n",
+                        "import sqlite3,sys,time\nwith sqlite3.connect(sys.argv[1]) as db:\n db.executescript('DELETE FROM actions; DELETE FROM audit_meta; DELETE FROM audit_receipts; DELETE FROM sqlite_sequence WHERE name=\"actions\";')\n db.executemany('INSERT INTO actions(time,request_id,action,detail) VALUES (?,NULL,\"daemon_stopped\",\"{}\")', [(time.time_ns() // 1000000,)] * 207493)\n",
                     ])
                     .arg(legacy.env.config.with_extension("history.sqlite3")),
                 0,

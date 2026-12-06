@@ -207,3 +207,21 @@ async fn framing_rejects_overflow_and_truncated_json() {
         );
     }
 }
+
+#[test]
+fn history_retention_defaults_to_thirty_days_and_requires_a_finite_period() {
+    assert_eq!(
+        libzond::config::Config::parse("").unwrap().retention.days,
+        30
+    );
+    assert_eq!(
+        libzond::config::Config::parse("[retention]\ndays = 7")
+            .unwrap()
+            .retention
+            .days,
+        7
+    );
+    for days in [0, 36501] {
+        assert!(libzond::config::Config::parse(&format!("[retention]\ndays = {days}")).is_err());
+    }
+}

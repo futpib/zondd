@@ -877,8 +877,26 @@ History retains exact input, resolved executable/argv, working directory,
 retained output, exit status and action timestamps. SQLite storage is private
 (0600), survives restarts, and is scoped to the config: `config.toml` uses the adjacent
 `config.history.sqlite3` database. Its WAL/SHM files belong with that database;
-use SQLite backup tooling for a consistent live backup. History is retained
-until explicitly removed by the account owner. Background-capable output is
+use SQLite backup tooling for a consistent live backup. Finished history is kept
+for **30 days** by default. Set the period in the receiver configuration:
+
+```toml
+[retention]
+days = 30
+```
+
+The range is 1–36500 days. Cleanup runs at daemon startup and hourly, using the
+current configuration. It removes old inactive rule states, terminal requests,
+their output, and an old prefix of the action log. Active grants, pending proposals
+and unfinished requests survive. Request retention starts at the last update;
+rule retention starts at the last state change. Audit events needed to attribute
+surviving requests or signed outcomes can extend the retained prefix beyond the
+configured period. Cleanup is transactional and recorded as `history_pruned`.
+SQLite reuses freed pages, erases deleted content, checkpoints its WAL, and
+compacts the database when substantial free space accumulates. This is ordinary
+database cleanup, not a guarantee of secure erasure from backups or storage media.
+
+Background-capable output is
 stored in bounded per-request chunks; `follow` reads those chunks. Unfinished
 records on startup are marked interrupted; they are never automatically replayed.
 
@@ -958,7 +976,24 @@ caller key fingerprint into their forced command; management key attribution
 requires OpenSSH `ExposeAuthInfo yes`. Existing caller entries can be refreshed
 through `authorize-key`; missing attribution is shown explicitly.
 
-Android **Export audit history** saves the full verified range, checkpoint,
+After cleanup, a retention checkpoint identifies the removed prefix. Retained
+events keep their original sequence numbers, bytes and hashes. Updated Android
+clients and `verify-audit` check the remaining range. Signatures referring to an
+expired checkpoint remain checkable, but continuity with that earlier history
+is explicitly reported as unavailable. Old signed requests whose checkpoint
+has expired are rejected, even after their replay records have been removed.
+
+A phone whose checkpoint is still retained verifies continuity normally. If its
+checkpoint predates the retained range, decisions remain blocked and the old
+checkpoint is preserved. **History → Trust retained history** explains the gap
+and requires confirmation before checking and saving a new checkpoint. A changed
+log ID, rollback, or corrupt retained event is still rejected. Update Android and
+`zondctl` before deploying retention: older controllers reject the version-2 audit
+snapshot once pruning begins. Unpruned snapshots and existing version-1 exports
+remain supported. Phone decision receipts use the receiver's retention period
+and are cleaned up when signing or exporting.
+
+Android **Export audit history** saves the retained verified range, checkpoint,
 migration boundary, signed events and local decision receipts as JSON. Verify
 the saved bytes independently:
 

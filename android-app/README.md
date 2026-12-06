@@ -154,6 +154,13 @@ the query while using **Load earlier** to page through matches. This history
 search requires updated `zondd` and `zondctl` on the receiver. Command output is
 available in request details but is not included in the summary search.
 
+Finished history expires after 30 days by default; the receiver's `[retention]`
+`days` setting controls the period. Active work and grants remain. History shows
+where retained audit verification begins. If your saved checkpoint has expired,
+**Trust retained history** explains the unverifiable gap and asks before saving
+a new checkpoint. Update the app and receiver CLI before enabling cleanup on
+the daemon; older versions cannot verify a pruned audit log.
+
 QR scan buttons are available beside connection targets (including quick connect),
 private keys, passphrases, passwords, and relay URLs. Scan with the camera or choose
 a QR image from the gallery. The decoded text fills the field for review; it does

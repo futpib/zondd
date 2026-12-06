@@ -535,10 +535,18 @@ pub fn event(event: &Event) -> anyhow::Result<String> {
         Event::Pending { request } => out.push_str(&pending(request)),
         Event::AuditSnapshot {
             checkpoint,
+            retained_after,
+            retention_days,
             legacy_through_sequence,
             chain_version,
         } => {
             out.push_str(&details("Audit checkpoint", checkpoint)?);
+            if let Some(boundary) = retained_after {
+                out.push_str(&details("History retained after", boundary)?);
+            }
+            if let Some(days) = retention_days {
+                field(&mut out, "Retention days", days);
+            }
             field(&mut out, "Legacy through sequence", legacy_through_sequence);
             field(&mut out, "Chain version", chain_version);
         }

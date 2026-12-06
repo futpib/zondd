@@ -254,8 +254,13 @@ async fn dispatch(
                 )?);
             }
             let history = libzond::history::History::open(config)?;
+            let boundary = history.retained_after()?;
+            let retention_days = libzond::config::read(config)
+                .and_then(|text| libzond::config::Config::parse(&text))
+                .ok()
+                .map(|config| config.retention.days);
             return Ok(
-                json!({"type":"audit_snapshot","checkpoint":history.checkpoint()?,"legacy_through_sequence":history.legacy_through_sequence()?,"chain_version":libzond::audit::VERSION,"daemon_online":false}),
+                json!({"type":"audit_snapshot","checkpoint":history.checkpoint()?,"retained_after":boundary,"retention_days":retention_days,"legacy_through_sequence":history.legacy_through_sequence()?,"chain_version":if boundary.sequence == 0 { 1 } else { 2 },"daemon_online":false}),
             );
         }
         Control::AuditPage {

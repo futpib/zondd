@@ -117,6 +117,13 @@ class AuditHistoryPaused implements Exception {
       'History verification paused while preparing a decision. Refresh to continue.';
 }
 
+class AuditHistoryExpired extends StateError {
+  AuditHistoryExpired()
+    : super(
+        'Your saved checkpoint is older than the retained history. Open History to review and trust a new checkpoint.',
+      );
+}
+
 class AuditIntegrityFailure extends StateError {
   AuditIntegrityFailure(super.message);
 }
@@ -156,6 +163,7 @@ Future<Map<String, dynamic>> prepareAuditedRequest(
       verifier.scope,
       Map<String, dynamic>.from(verifier.checkpoint!),
       body,
+      retentionDays: verifier.retentionDays,
     );
     if (!active) throw const AuditPreparationTimeout();
     return {...body, 'actor': proof};
@@ -198,8 +206,9 @@ class AuditDevice {
   Future<Map<String, dynamic>> sign(
     String scope,
     Map<String, dynamic> checkpoint,
-    Map<String, dynamic> body,
-  ) => _serial(() async {
+    Map<String, dynamic> body, {
+    int retentionDays = 30,
+  }) => _serial(() async {
     final key = _key ??= await _loadKey();
     final random = Random.secure();
     final nonce = auditHex(List.generate(32, (_) => random.nextInt(256)));
@@ -225,8 +234,7 @@ class AuditDevice {
     // Receipts contain decision metadata, never answers or complete policy files.
     {
       final indexKey = 'audit:receipts:$scope';
-      final value = await storage.read(indexKey);
-      final receipts = value == null ? <dynamic>[] : jsonDecode(value) as List;
+      final receipts = await _retainedReceipts(scope, retentionDays);
       await storage.write(
         indexKey,
         jsonEncode([
@@ -242,10 +250,24 @@ class AuditDevice {
     return proof;
   });
 
-  Future<List<dynamic>> receipts(String scope) async {
-    final value = await storage.read('audit:receipts:$scope');
-    return value == null ? [] : jsonDecode(value) as List;
+  Future<List<dynamic>> _retainedReceipts(String scope, int days) async {
+    final key = 'audit:receipts:$scope';
+    final value = await storage.read(key);
+    final all = value == null ? <dynamic>[] : jsonDecode(value) as List;
+    final cutoff =
+        DateTime.now().millisecondsSinceEpoch -
+        Duration(days: days).inMilliseconds;
+    final retained = all
+        .where((r) => (r['created_unix_ms'] as int? ?? 0) >= cutoff)
+        .toList();
+    if (retained.length != all.length) {
+      await storage.write(key, jsonEncode(retained));
+    }
+    return retained;
   }
+
+  Future<List<dynamic>> receipts(String scope, {int retentionDays = 30}) =>
+      _serial(() => _retainedReceipts(scope, retentionDays));
 }
 
 bool auditEqual(dynamic a, dynamic b) {
@@ -400,14 +422,16 @@ void verifyAuditEvent(String logId, Map<String, dynamic> event) {
 void verifyAuditBinding(
   Map<String, dynamic> event,
   Map<int, String> hashes,
-  Map<String, Map<String, dynamic>> receipts,
-) {
+  Map<String, Map<String, dynamic>> receipts, {
+  int retainedAfter = 0,
+}) {
   final detail = event['detail'] as Map;
   final actor = detail['actor'] as Map?;
   if (event['action'] == 'signed_decision') {
     final proof = detail['proof'] as Map;
     final observed = proof['checkpoint'] as Map;
-    if (hashes[observed['sequence']] != observed['hash']) {
+    if ((observed['sequence'] as int) >= retainedAfter &&
+        hashes[observed['sequence']] != observed['hash']) {
       throw StateError('Signed decision checkpoint changed.');
     }
     final id = '${actor!['device_signing_key']}:${proof['nonce']}';
@@ -463,6 +487,9 @@ class AuditVerifier {
   final events = <int, Map<String, dynamic>>{};
   final _receipts = <String, Map<String, dynamic>>{};
   Map<String, dynamic>? checkpoint;
+  Map<String, dynamic>? retainedAfter;
+  int signedCheckpointsBeforeRetention = 0;
+  int retentionDays = 30;
   int legacyThrough = 0;
   int unrecordedReceipts = 0;
   bool online = true, firstObservation = false;
@@ -474,7 +501,10 @@ class AuditVerifier {
   static final _pendingDecisionChecks = <String, int>{};
   Future<bool> hasSavedCheckpoint() async =>
       await storage.read('audit:checkpoint:$scope') != null;
-  Future<void> sync({bool includeLegacy = true}) async {
+  Future<void> sync({
+    bool includeLegacy = true,
+    bool acceptExpiredCheckpoint = false,
+  }) async {
     // Gates only complete successfully. Verification errors belong to each
     // caller, even when UI work and a decision use different Dart error zones.
     final previous = _scopeTails[scope] ?? Future<void>.value();
@@ -486,7 +516,11 @@ class AuditVerifier {
     await previous;
     _checkingImportedHistory = false;
     try {
-      await _sync(includeLegacy: includeLegacy, allowPause: includeLegacy);
+      await _sync(
+        includeLegacy: includeLegacy,
+        allowPause: includeLegacy,
+        acceptExpiredCheckpoint: acceptExpiredCheckpoint,
+      );
     } on AuditHistoryPaused {
       rethrow;
     } catch (error) {
@@ -517,9 +551,10 @@ class AuditVerifier {
   Future<void> _sync({
     required bool includeLegacy,
     bool allowPause = false,
+    bool acceptExpiredCheckpoint = false,
   }) async {
     final snapshot = await api.request({'method': 'audit_snapshot'});
-    if (snapshot['chain_version'] != 1) {
+    if (![1, 2].contains(snapshot['chain_version'])) {
       throw AuditIntegrityFailure(
         'This receiver does not support history verification.',
       );
@@ -527,6 +562,26 @@ class AuditVerifier {
     final target = Map<String, dynamic>.from(snapshot['checkpoint'] as Map);
     final logId = target['log_id'] as String;
     final through = target['sequence'] as int;
+    final boundary = snapshot['retained_after'] == null
+        ? <String, dynamic>{
+            'log_id': logId,
+            'sequence': 0,
+            'hash': auditGenesis(logId),
+          }
+        : Map<String, dynamic>.from(snapshot['retained_after'] as Map);
+    final days = snapshot['retention_days'] as int? ?? 30;
+    if (days < 1 || days > 36500) {
+      throw AuditIntegrityFailure('Invalid history retention period.');
+    }
+    final start = boundary['sequence'] as int;
+    auditUnhex(boundary['hash'] as String, 32);
+    if (boundary['log_id'] != logId ||
+        start < 0 ||
+        start > through ||
+        (start == 0 && boundary['hash'] != auditGenesis(logId)) ||
+        (start > 0 && snapshot['chain_version'] != 2)) {
+      throw AuditIntegrityFailure('Invalid audit retention boundary.');
+    }
     final legacy = snapshot['legacy_through_sequence'] as int;
     if (through < 0 || legacy < 0 || legacy > through) {
       throw AuditIntegrityFailure('Invalid audit snapshot boundary.');
@@ -535,14 +590,20 @@ class AuditVerifier {
     final saved = stored == null
         ? null
         : jsonDecode(stored) as Map<String, dynamic>;
-    final old = saved?['checkpoint'] as Map?;
+    var old = saved?['checkpoint'] as Map?;
     if (old != null &&
         (old['log_id'] != logId ||
             through < (old['sequence'] as int) ||
-            saved!['legacy_through_sequence'] != legacy)) {
+            saved!['legacy_through_sequence'] != legacy ||
+            ((saved['retained_after'] as Map?)?['sequence'] as int? ?? 0) >
+                start)) {
       throw AuditIntegrityFailure(
         'History was replaced or rolled back. The phone checkpoint is preserved.',
       );
+    }
+    if (old != null && (old['sequence'] as int) < start) {
+      if (!acceptExpiredCheckpoint) throw AuditHistoryExpired();
+      old = null;
     }
     // Imported events predate integrity tracking. Decisions check the chain
     // from its migration boundary; browsing and exporting still check all rows.
@@ -555,13 +616,16 @@ class AuditVerifier {
         (old != null && old['sequence'] != 0 && old['sequence'] < legacy);
     final full =
         checkpoint == null ||
+        retainedAfter?['sequence'] != start ||
         _invalidatedScopes.contains(scope) ||
         (checkLegacy && !_includesLegacy);
-    _checkingImportedHistory = checkLegacy && legacy > 0;
+    _checkingImportedHistory = checkLegacy && legacy > start;
     var sequence = full
-        ? (checkLegacy ? 0 : legacy)
+        ? (checkLegacy ? start : max(start, legacy))
         : checkpoint!['sequence'] as int;
-    var previous = full ? auditGenesis(logId) : checkpoint!['hash'] as String;
+    var previous = full
+        ? boundary['hash'] as String
+        : checkpoint!['hash'] as String;
     if (checkpoint != null &&
         (checkpoint!['log_id'] != logId || through < sequence)) {
       throw AuditIntegrityFailure('History was replaced or rolled back.');
@@ -571,12 +635,12 @@ class AuditVerifier {
         ? <String, Map<String, dynamic>>{}
         : Map<String, Map<String, dynamic>>.from(_receipts);
     final hashes = <int, String>{
-      0: auditGenesis(logId),
+      start: boundary['hash'] as String,
       if (!full)
         for (final event in events.values)
           event['sequence'] as int: event['hash'] as String,
     };
-    if (full && sequence > 0) {
+    if (full && sequence > start) {
       final boundary = await api.request({
         'method': 'audit_page',
         'after': legacy - 1,
@@ -638,14 +702,15 @@ class AuditVerifier {
         if (!checkLegacy && event['action'] == 'signed_decision') {
           final observed = event['detail']['proof']['checkpoint'] as Map;
           if (!hashes.containsKey(observed['sequence']) &&
-              (observed['sequence'] as int) < legacy) {
+              (observed['sequence'] as int) < legacy &&
+              (observed['sequence'] as int) >= start) {
             // An older signed checkpoint needs the imported prefix too.
             await _sync(includeLegacy: true);
             return;
           }
         }
         try {
-          verifyAuditBinding(event, hashes, receipts);
+          verifyAuditBinding(event, hashes, receipts, retainedAfter: start);
         } catch (error) {
           throw AuditIntegrityFailure('$error');
         }
@@ -675,6 +740,7 @@ class AuditVerifier {
     var missing = 0;
     for (final receipt in local == null ? [] : jsonDecode(local) as List) {
       final proof = receipt['proof'] as Map;
+      if ((proof['checkpoint']['sequence'] as int) < start) continue;
       final fingerprint =
           'ed25519:SHA256:${base64Encode(sha256.convert(auditUnhex(proof['public_key'] as String, 32)).bytes).replaceAll('=', '')}';
       if (!receipts.containsKey('$fingerprint:${proof['nonce']}')) missing++;
@@ -689,11 +755,15 @@ class AuditVerifier {
       jsonEncode({
         'checkpoint': target,
         'legacy_through_sequence': legacy,
+        'retained_after': boundary,
+        if (acceptExpiredCheckpoint) 'accepted_history_gap': true,
         'observed_unix_ms': DateTime.now().millisecondsSinceEpoch,
       }),
     );
     firstObservation = old == null;
     checkpoint = target;
+    retainedAfter = boundary;
+    retentionDays = days;
     legacyThrough = legacy;
     unrecordedReceipts = missing;
     online = snapshot['daemon_online'] != false;
@@ -704,6 +774,14 @@ class AuditVerifier {
       _legacyInvalidatedScopes.remove(scope);
     }
     events.addAll(additions);
+    signedCheckpointsBeforeRetention = events.values
+        .where(
+          (event) =>
+              event['action'] == 'signed_decision' &&
+              (event['detail']['proof']['checkpoint']['sequence'] as int) <
+                  start,
+        )
+        .length;
     _receipts
       ..clear()
       ..addAll(receipts);
@@ -763,15 +841,22 @@ class AuditVerifier {
       ..sort((a, b) => (a['sequence'] as int).compareTo(b['sequence'] as int));
     return {
       'format': 'zondd-audit-export',
-      'version': 1,
+      'version': (retainedAfter?['sequence'] ?? 0) > 0 ? 2 : 1,
+      'retained_after': retainedAfter,
       'receiver_scope': scope,
       'checkpoint': checkpoint,
-      'range': {'after': 0, 'through': checkpoint!['sequence']},
+      'range': {
+        'after': retainedAfter?['sequence'] ?? 0,
+        'through': checkpoint!['sequence'],
+      },
       'legacy_through_sequence': legacyThrough,
       'exported_unix_ms': DateTime.now().millisecondsSinceEpoch,
       'evidence': 'receiver_history_checked_against_phone_checkpoint',
       'events': sorted,
-      'device_receipts': await device.receipts(scope),
+      'device_receipts': await device.receipts(
+        scope,
+        retentionDays: retentionDays,
+      ),
     };
   }
 }

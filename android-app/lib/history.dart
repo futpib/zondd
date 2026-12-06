@@ -63,6 +63,8 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
   bool activity = false, loading = false, loaded = false, paged = false;
   bool includeReads = false, grouped = true, exporting = false;
   bool auditUnsupported = false;
+  bool checkpointExpired = false;
+  int? retainedAfterSequence;
   AuditVerifier? verifier;
   String? auditError;
   ControlConnection? get connection =>
@@ -157,6 +159,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
           await verifier!.sync();
           if (!mounted || generation != selectedGeneration) return;
           auditError = null;
+          checkpointExpired = false;
+          final boundary = verifier!.retainedAfter?['sequence'] as int? ?? 0;
+          if (retainedAfterSequence != boundary) {
+            final changed = retainedAfterSequence != null;
+            retainedAfterSequence = boundary;
+            if (changed) {
+              setState(() {
+                resetResults();
+                expandedActions.clear();
+              });
+              return;
+            }
+          }
         } on StateError catch (e) {
           if (e.message == 'invalid control request') {
             if (await verifier!.hasSavedCheckpoint()) {
@@ -245,6 +260,7 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
         setState(() {
           error = '$e';
           if (verifier != null && !auditUnsupported) auditError = '$e';
+          checkpointExpired = e is AuditHistoryExpired;
         });
       }
     } finally {
@@ -262,6 +278,49 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
     loaded = false;
     paged = false;
     error = null;
+  }
+
+  Future<void> trustRetainedHistory() async {
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Trust retained history?'),
+        content: const Text(
+          'Older history has expired. Zond cannot verify the gap since your saved checkpoint. Continue only if you trust this receiver. The remaining history will be checked before saving a new checkpoint.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Trust retained history'),
+          ),
+        ],
+      ),
+    );
+    if (accepted != true || !mounted) return;
+    setState(() => loading = true);
+    try {
+      await verifier!.sync(acceptExpiredCheckpoint: true);
+      if (!mounted) return;
+      setState(() {
+        checkpointExpired = false;
+        auditError = null;
+        resetResults();
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          error = '$e';
+          auditError = '$e';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+    if (mounted && auditError == null) await fetch();
   }
 
   void searchChanged(String text) {
@@ -310,6 +369,19 @@ class HistoryPageState extends State<HistoryPage> with WidgetsBindingObserver {
             if (auditUnsupported)
               const Text(
                 'Receiver has no audit verification. History is unverified.',
+              ),
+            if (checkpointExpired)
+              TextButton(
+                onPressed: loading ? null : trustRetainedHistory,
+                child: const Text('Trust retained history'),
+              ),
+            if ((verifier?.retainedAfter?['sequence'] as int? ?? 0) > 0)
+              Text(
+                'History through event ${verifier!.retainedAfter!['sequence']} has expired. Verification covers retained history only.',
+              ),
+            if ((verifier?.signedCheckpointsBeforeRetention ?? 0) > 0)
+              Text(
+                '${verifier!.signedCheckpointsBeforeRetention} signed decisions refer to expired checkpoints. Their signatures are valid; their earlier history is unavailable.',
               ),
             if ((verifier?.checkpoint != null || auditError != null) &&
                 !auditUnsupported)

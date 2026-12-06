@@ -306,3 +306,73 @@ fn search_filters_before_pagination_and_keeps_actions_scoped() {
         );
     }
 }
+
+#[test]
+fn startup_applies_configured_retention_without_removing_live_grants() {
+    use libzond::{audit, history::History};
+    use rusqlite::{Connection, params};
+    let env = TestEnv::new();
+    env.request("exec", command("/usr/bin/id", &["-u"]));
+    let proposal = env.request(
+        "exec",
+        json!({"method":"propose_rule","source":"rule keep() { run true }"}),
+    )["proposal"]
+        .clone();
+    env.request("admin", json!({"method":"resolve_rule","proposal_id":proposal["id"],"digest":proposal["digest"],"approve":true}));
+    env.stop_daemon();
+    let head = History::open(&env.config).unwrap().checkpoint().unwrap();
+    let db = Connection::open(env.config.with_extension("history.sqlite3")).unwrap();
+    let past = libzond::history::now() as i64 - 2 * 86_400_000;
+    db.execute(
+        "UPDATE requests SET record=json_set(record,'$.updated_unix_ms',?1)",
+        [past],
+    )
+    .unwrap();
+    db.execute("UPDATE rule_states SET updated=?1", [past])
+        .unwrap();
+    // Age a valid unsigned fixture, including its integrity chain.
+    let rows: Vec<(i64, String)> = db
+        .prepare("SELECT sequence,hash_payload FROM actions ORDER BY sequence")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut previous = audit::genesis(&head.log_id);
+    for (sequence, payload) in rows {
+        let mut payload: Value = serde_json::from_str(&payload).unwrap();
+        payload["time_unix_ms"] = json!(past);
+        let payload = payload.to_string();
+        let hash = audit::event_hash(&head.log_id, &previous, &payload);
+        db.execute(
+            "UPDATE actions SET time=?1,previous_hash=?2,hash=?3,hash_payload=?4 WHERE sequence=?5",
+            params![past, previous, hash, payload, sequence],
+        )
+        .unwrap();
+        previous = hash;
+    }
+    db.execute(
+        "UPDATE audit_meta SET value=?1 WHERE key='head_hash'",
+        [previous],
+    )
+    .unwrap();
+    drop(db);
+    // Two-day-old history survives the default, then expires under a one-day policy.
+    env.start_daemon();
+    assert!(!records(&env).is_empty());
+    env.stop_daemon();
+    fs::write(
+        &env.config,
+        format!("{}\n[retention]\ndays = 1\n", env.policy),
+    )
+    .unwrap();
+    env.start_daemon();
+    assert!(records(&env).is_empty());
+    let rules = env.request("exec", json!({"method":"rules"}));
+    assert_eq!(rules["rules"][0]["status"], "active");
+    let snapshot = env.request("admin", json!({"method":"audit_snapshot"}));
+    assert_eq!(snapshot["chain_version"], 2);
+    assert_eq!(snapshot["retention_days"], 1);
+    assert!(snapshot["retained_after"]["sequence"].as_u64().unwrap() > 0);
+    History::open(&env.config).unwrap().verify_chain().unwrap();
+}
