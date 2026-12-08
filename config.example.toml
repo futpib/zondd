@@ -17,7 +17,7 @@ max_connections = 128
 [principals.automation]
 cwd = "/"
 # Aggressive secret redaction is also the default when this field is omitted.
-# Output is buffered until completion; binary/oversized output is withheld.
+# Output streams through stateful redaction; binary/oversized output stops it.
 # Set "none" explicitly only for a principal that needs unfiltered output.
 output_filter = "secrets"
 allow_exec = true

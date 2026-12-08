@@ -273,6 +273,11 @@ zondctl --host alice@server --identity ~/.ssh/caller cancel REQUEST_ID
 # Named operations use invoke OPERATION [ARGS...] the same way.
 ```
 
+Ordinary `exec` and `invoke` stream released stdout and stderr immediately,
+before the background deadline. The CLI prints each chunk once and resumes
+automatic following after its last received sequence if the job backgrounds.
+`--detach` suppresses these intermediate chunks while waiting for the job ID.
+
 `follow` sends retained output first, then newly released stdout and stderr, and exits
 with the job's result. It may be disconnected and restarted; `--after SEQUENCE`
 resumes after an output chunk sequence from `--json` mode. Automatic following
@@ -281,9 +286,9 @@ following, Ctrl-C exits the CLI with status 130 and leaves the job running;
 use `cancel` to stop it. A gap event warns
 when earlier output has been discarded. `cancel` kills the job's process group.
 Once a command moves to the background, it has no wall-time timeout. With the
-default secret filtering, output stays buffered until completion and
+default secret filtering, output streams after incremental redaction and
 `max_output_bytes` remains a hard combined stdout/stderr limit. With filtering
-explicitly disabled, output streams live and this limit becomes a per-job
+explicitly disabled, this limit becomes a per-job
 retention cap after backgrounding. Before that point, disconnect cancels the
 command and exceeding the output limit kills it.
 `max_running` still limits concurrent processes. Backgrounded output and status
@@ -295,36 +300,49 @@ input cannot run this way.
 
 Every principal defaults to `output_filter = "secrets"`, including existing
 policies that omit the field and the built-in policy. This is the strictest
-mode: pinned `secrets_scanner` rules plus conservative credential-field,
-authorization/cookie, URL userinfo, private-key, hex/UUID and high-entropy token
-rules. Short credential-labelled values are redacted regardless of entropy.
-Expect false positives, including hashes, identifiers and some URLs. Matches
-are replaced with `[REDACTED_SECRET]`; inline `gitleaks:allow` markers cannot
-suppress filtering. Rules are bundled with the receiver and do not use cache
-or environment overrides.
+mode: pinned `secrets_scanner` patterns plus conservative credential-field,
+authorization/cookie, URL userinfo, private-key, hex/UUID and opaque-token
+patterns. Filtering uses a stateful matcher across pipe reads; there is no
+whole-command buffering mode. Only redacted output reaches callers, `follow`,
+history and SQLite, while the command is still running.
 
-Filtering runs in `zondd`, for raw commands, named operations and reusable typed
-rules. The receiver buffers the entire stdout and stderr in memory, scans them
-separately after process exit, and releases only redacted bytes to callers,
-`follow`, history and SQLite. Secrets split across pipe reads are scanned together.
-There is no live output in this mode. Cancellation or execution failure discards
-the buffer. Nonzero exit status still returns filtered output and the original
-status. Running jobs retain their admission-time filter even across policy reloads;
-the `execution_started` action records the effective mode.
+The matcher retains unfinished candidates until they cannot form a future
+match, and replaces recognized spans with `[REDACTED_SECRET]`. It covers whole
+matches (including credential labels), all overlapping matches, and whole UTF-8
+characters. To favor false positives over leaks, it ignores entropy thresholds,
+allowlists, keyword prefilters, regex boundary assertions and greedy/lazy match
+preferences. Inline `gitleaks:allow` markers cannot suppress filtering. Rules
+with large Unicode classes retain their ASCII ranges and conservatively accept
+all non-ASCII characters to bound matcher memory. Large token-length bounds
+are widened too, so very long tokens cannot multiply matching work. Rules are
+bundled with the receiver and do not use cache or environment overrides.
+Expect false positives, including hashes, identifiers and some URLs. Unbounded
+multiline patterns can delay or redact the remainder of a stream; there is no
+fixed overlap or latency guarantee for ambiguous text.
+
+Filtering applies to raw commands, named operations and reusable typed rules.
+Stdout and stderr have independent matching and UTF-8 state. Cancellation or
+execution failure discards unresolved bytes; already released filtered output
+remains in history. Nonzero exit status still returns filtered output and the
+original status. Running jobs retain their admission-time filter even across
+policy reloads; the `execution_started` action records the effective mode.
 
 The combined raw and redacted output must each fit `[limits] max_output_bytes`
 (default 1 MiB), even for background jobs. Crossing the raw limit terminates the
-command. Invalid UTF-8, control characters other than tab/CR/LF, scanner errors,
-scan timeouts and oversized redacted output cause an error with **all output
-withheld**. This includes binary screenshots and terminal escape sequences.
+command. Invalid UTF-8 (including an unfinished character at EOF), control
+characters other than tab/CR/LF, matcher errors, scan timeouts and oversized
+redacted output stop the stream and withhold the failing chunk and unresolved
+bytes. Earlier filtered output cannot be retracted. Binary screenshots and
+terminal escape sequences are rejected.
 
-To deliberately allow unfiltered bytes and streaming, set `output_filter = "none"`
+To deliberately allow unfiltered streaming bytes, set `output_filter = "none"`
 on the receiving principal. A named operation may set `output_filter = "secrets"`
 to tighten such a principal. An operation's omitted or `"none"` setting inherits
 the principal's minimum; it cannot weaken a `"secrets"` principal. There is no
 caller flag to bypass filtering. `permissions`, `check` and `operations`
-expose the policy or effective mode. This adds policy metadata to command protocol 3; upgrade `zondctl` and `zondd`
-together. Older clients receive an explicit protocol upgrade error.
+expose the policy or effective mode. Command protocol 4 requires foreground
+streaming support; upgrade `zondctl` and `zondd` together. Older clients receive
+an explicit protocol upgrade error.
 
 This is a heuristic output filter, not a confidentiality guarantee or browser
 sandbox. It cannot recognize every unlabelled password or arbitrary encoding,
@@ -1245,17 +1263,17 @@ One UTF-8 JSON object followed by LF per frame. Every command connection starts
 with a stable handshake, before any command or credential is sent:
 
 ```json
-{"handshake":1,"protocols":[3],"capabilities":["client-info"]}
+{"handshake":1,"protocols":[4],"capabilities":["client-info"]}
 ```
 
 The peer responds with its selected command protocol, the intersection of
 supported optional capabilities, and its diagnostic build identity:
 
 ```json
-{"handshake":1,"protocol":3,"capabilities":["client-info"],"peer":{"name":"zondd","version":"0.1.0 (build)"},"error":null}
+{"handshake":1,"protocol":4,"capabilities":["client-info"],"peer":{"name":"zondd","version":"0.1.0 (build)"},"error":null}
 ```
 
-Only **command protocol 3** is implemented. Breaking command, response, or rule
+Only **command protocol 4** is implemented. Breaking command, response, or rule
 schema changes bump that number; old command schemas are not translated or kept
 as alternate implementations. The small handshake and error format stay stable.
 No common protocol produces `protocol: null`, an empty capabilities list, and an
@@ -1300,17 +1318,22 @@ Or a named operation:
 After the handshake, each connection carries **one request**. Keep its writing
 side open until the terminal response; EOF or additional request bytes cancel an attached request
 or `follow` session, but do not cancel a backgrounded job. Responses echo
-the version and ID. An optional `pending` event precedes one terminal event:
+the version and ID. Optional `pending`, `output` and `output_truncated` events
+precede one terminal event:
 `completed`, `rejected`, `error`, `operations`, `permissions`, `checked`,
 `queue`, `resolved`, `credential_answered`, `status`, `submitted`, `job`, or `cancelled`.
 `completed.stdout` and `.stderr` are base64 strings; `code` or `signal` describes
-termination. Arbitrary output bytes survive JSON transport only when output
+termination. These completed fields remain aggregate snapshots: clients that
+already consumed `output` frames must not print the snapshot again. Arbitrary
+output bytes survive JSON transport only when output
 filtering is explicitly disabled; the default accepts and redacts text only.
 
 Principal methods: `run`, `invoke`, `follow`, `job`, `request_detail`, `cancel`,
 `withdraw`, `propose_rule`, `wait_rule`, `rules`, `list_operations`, `permissions`,
 `check`. A `run` or `invoke` that exceeds the
-execution deadline returns `submitted` with a request ID. `follow` emits
+execution deadline returns `submitted` with a request ID. Both requests emit
+`output` frames while attached; resume `follow` with `after` set to the last
+received sequence to avoid replay. `follow` emits
 base64 `output` events with per-job sequence numbers, optional
 `output_truncated`, then a terminal `job` event. `job` returns one status
 snapshot; `cancel` returns `cancelled`.

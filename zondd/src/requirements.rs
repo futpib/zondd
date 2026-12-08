@@ -44,14 +44,20 @@ async fn user_service(unit: &str, cwd: &Path) -> Result<()> {
     let mut stderr = Vec::new();
     // Use the same session bus and restricted environment as the reviewed command.
     // Dropping this future on timeout or cancellation kills and reaps the query process.
-    let result = execution::execute(&command, cwd, None, |is_err, bytes| {
-        ensure!(
-            stdout.len() + stderr.len() + bytes.len() <= 16 * 1024,
-            "service query output exceeded limit"
-        );
-        if is_err { &mut stderr } else { &mut stdout }.extend_from_slice(bytes);
-        Ok(())
-    })
+    let result = execution::execute(
+        &command,
+        cwd,
+        None,
+        |is_err, bytes| {
+            ensure!(
+                stdout.len() + stderr.len() + bytes.len() <= 16 * 1024,
+                "service query output exceeded limit"
+            );
+            if is_err { &mut stderr } else { &mut stdout }.extend_from_slice(bytes);
+            Ok(())
+        },
+        None,
+    )
     .await?;
     ensure!(
         matches!(

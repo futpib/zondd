@@ -12,7 +12,14 @@ Future<StreamIterator<String>> callerEvents(SSHSession session) async {
     session.stdout
         .cast<List<int>>()
         .transform(utf8.decoder)
-        .transform(const LineSplitter()),
+        .transform(const LineSplitter())
+        // These fixtures inspect the completed aggregate after approval.
+        .where((line) {
+          final event = jsonDecode(line) as Map;
+          final body = event['body'];
+          return body is! Map ||
+              (body['type'] != 'output' && body['type'] != 'output_truncated');
+        }),
   );
   try {
     session.stdin.add(
@@ -20,7 +27,7 @@ Future<StreamIterator<String>> callerEvents(SSHSession session) async {
         utf8.encode(
           '${jsonEncode({
             'handshake': 1,
-            'protocols': [3],
+            'protocols': [4],
             'capabilities': [],
           })}\n',
         ),
@@ -34,7 +41,7 @@ Future<StreamIterator<String>> callerEvents(SSHSession session) async {
     final welcome = jsonDecode(events.current) as Map;
     expect(welcome['error'], isNull, reason: jsonEncode(welcome));
     expect(welcome['handshake'], 1, reason: jsonEncode(welcome));
-    expect(welcome['protocol'], 2, reason: jsonEncode(welcome));
+    expect(welcome['protocol'], 4, reason: jsonEncode(welcome));
     expect(welcome['capabilities'], isEmpty, reason: jsonEncode(welcome));
     return events;
   } catch (_) {

@@ -696,6 +696,11 @@ async fn run(cli: Cli) -> Result<u8> {
         Action::Exec { detach: false, .. } | Action::Invoke { detach: false, .. }
     );
     let mut following = None;
+    let mut output_sequence = 0;
+    let detach = matches!(
+        cli.command,
+        Action::Exec { detach: true, .. } | Action::Invoke { detach: true, .. }
+    );
     let mut waiting_rule = match &cli.command {
         Action::WaitRule { id } => Some(id.clone()),
         _ => None,
@@ -741,6 +746,9 @@ async fn run(cli: Cli) -> Result<u8> {
             if let Some(rules) = rules {
                 rules.retain(|rule| matches!(rule.status.as_str(), "active" | "pending"));
             }
+        }
+        if detach && matches!(event, Event::Output { .. } | Event::OutputTruncated { .. }) {
+            continue;
         }
         if cli.json {
             println!("{}", serde_json::to_string(&event)?);
@@ -828,7 +836,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 stdout,
                 stderr,
             } => {
-                if !cli.json {
+                if !cli.json && output_sequence == 0 {
                     std::io::stdout().write_all(&STANDARD.decode(stdout)?)?;
                     std::io::stderr().write_all(&STANDARD.decode(stderr)?)?;
                 }
@@ -867,7 +875,13 @@ async fn run(cli: Cli) -> Result<u8> {
                 }
                 return Ok(125);
             }
-            Event::Output { stderr, data, .. } => {
+            Event::Output {
+                sequence,
+                stderr,
+                data,
+                ..
+            } => {
+                output_sequence = sequence;
                 if !cli.json {
                     if stderr {
                         std::io::stderr().write_all(&STANDARD.decode(data)?)?;
@@ -898,7 +912,7 @@ async fn run(cli: Cli) -> Result<u8> {
                         let mut next = cli.connect().await?;
                         next.send(Request::Follow {
                             request_id: request_id.clone(),
-                            after: 0,
+                            after: output_sequence,
                         })
                         .await?;
                         Ok::<_, anyhow::Error>(next)

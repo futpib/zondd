@@ -95,13 +95,14 @@ fn exec_and_invoke_follow_json_through_completion_without_replaying() {
                 .stderr(Stdio::inherit()),
         );
         let stdout = caller.child.stdout.as_mut().unwrap();
-        let submitted = read_json(stdout);
-        assert_eq!(submitted["type"], "submitted", "{submitted}");
-        let id = submitted["request_id"].as_str().unwrap();
         let early = read_json(stdout);
         assert_eq!(early["type"], "output", "{early}");
         assert_eq!(decoded(&early, "data"), b"early\n");
         assert_eq!(early["stderr"], false);
+        let submitted = read_json(stdout);
+        assert_eq!(submitted["type"], "submitted", "{submitted}");
+        let id = submitted["request_id"].as_str().unwrap();
+        assert_eq!(early["request_id"], id);
         assert_eq!(job.job(id)["request"]["status"], "running");
         job.release();
         let late = read_json(stdout);
@@ -151,7 +152,7 @@ fn automatic_follow_keeps_command_stdout_and_stderr_separate() {
         .unwrap()
         .read_to_string(&mut stderr)
         .unwrap();
-    assert!(stderr.contains("Following job"), "{stderr}");
+
     assert!(stderr.contains("Receiver: local socket"), "{stderr}");
     assert!(stderr.contains("Completed: exit 7."), "{stderr}");
     assert_eq!(stderr.lines().filter(|line| *line == "late").count(), 1);
@@ -189,9 +190,10 @@ fn interrupting_automatic_follow_leaves_the_job_available() {
             .stderr(Stdio::inherit()),
     );
     let stdout = caller.child.stdout.as_mut().unwrap();
-    let submitted = read_json(stdout);
-    let id = submitted["request_id"].as_str().unwrap();
     assert_eq!(read_json(stdout)["type"], "output");
+    let submitted = read_json(stdout);
+    assert_eq!(submitted["type"], "submitted");
+    let id = submitted["request_id"].as_str().unwrap();
     caller.signal(Signal::SIGINT);
     assert_eq!(caller.wait(Duration::from_secs(5)).code(), Some(130));
     assert_eq!(job.job(id)["request"]["status"], "running");
@@ -256,9 +258,9 @@ fn remote_automatic_follow(iroh: bool) {
             .stderr(Stdio::inherit()),
     );
     let stdout = caller.child.stdout.as_mut().unwrap();
+    assert_eq!(decoded(&read_json(stdout), "data"), b"early\n");
     let submitted = read_json(stdout);
     assert_eq!(submitted["type"], "submitted", "{submitted}");
-    assert_eq!(decoded(&read_json(stdout), "data"), b"early\n");
     job.release();
     assert_eq!(decoded(&read_json(stdout), "data"), b"late\n");
     let terminal = read_json(stdout);

@@ -241,7 +241,7 @@ pub fn handshake(write: &mut impl Write, read: &mut (impl Read + AsFd)) {
     assert!(response["error"].is_null(), "{response}");
 }
 
-pub struct Session(BufReader<UnixStream>);
+pub struct Session(BufReader<UnixStream>, bool);
 impl Session {
     pub fn new(path: &Path, body: Value) -> Self {
         let mut socket = UnixStream::connect(path).unwrap();
@@ -253,9 +253,22 @@ impl Session {
             .unwrap();
         handshake(&mut socket.try_clone().unwrap(), &mut socket);
         writeln!(socket, "{}", json!({"version":1,"id":7,"body":body})).unwrap();
-        Self(BufReader::new(socket))
+        Self(
+            BufReader::new(socket),
+            matches!(body["method"].as_str(), Some("run" | "invoke")),
+        )
     }
     pub fn event(&mut self) -> Value {
+        // Aggregate request fixtures consume the terminal completed snapshot.
+        // Follow fixtures and CLI tests exercise individual output frames.
+        loop {
+            let event = self.stream_event();
+            if !self.1 || !matches!(event["type"].as_str(), Some("output" | "output_truncated")) {
+                return event;
+            }
+        }
+    }
+    pub fn stream_event(&mut self) -> Value {
         let mut line = String::new();
         self.0.read_line(&mut line).unwrap();
         let value: Value = serde_json::from_str(&line).unwrap();

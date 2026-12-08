@@ -65,6 +65,25 @@ fn strict_policy(env: &TestEnv) -> String {
         .replace("default = \"ask\"", "default = \"allow\"")
 }
 
+fn warm_filter(env: &TestEnv) {
+    assert_eq!(
+        checked(
+            env.cli().args([
+                "--quiet",
+                "--principal",
+                "exec",
+                "exec",
+                "/usr/bin/printf",
+                "%s",
+                "hello"
+            ]),
+            0
+        )
+        .stdout,
+        b"hello"
+    );
+}
+
 fn payload(env: &TestEnv, stdout: &[u8], stderr: &[u8]) -> [String; 2] {
     let paths = [
         env.dir.path().join("stdout.txt"),
@@ -153,8 +172,8 @@ fn default_filter_reaches_cli_history_follow_and_exit_status() {
         ]),
         7,
     );
-    assert_eq!(result.stdout, b"hello \xce\xbb\n[REDACTED_SECRET]\n");
-    assert_eq!(result.stderr, b"Cookie: [REDACTED_SECRET]\n");
+    assert_eq!(result.stdout, b"hello \xce\xbb\n[REDACTED_SECRET]");
+    assert_eq!(result.stderr, b"[REDACTED_SECRET]\n");
     let history = env.request("admin", json!({"method":"history"}));
     let id = history["requests"][0]["request_id"].as_str().unwrap();
     let record = job(&env, id);
@@ -162,9 +181,17 @@ fn default_filter_reaches_cli_history_follow_and_exit_status() {
     assert_eq!(decoded(&record["result"], "stdout"), result.stdout);
     assert_eq!(decoded(&record["result"], "stderr"), result.stderr);
     let mut follow = env.session("exec", json!({"method":"follow","request_id":id}));
-    assert_eq!(decoded(&follow.event(), "data"), result.stdout);
-    assert_eq!(decoded(&follow.event(), "data"), result.stderr);
-    assert_eq!(follow.event()["request"]["status"], "completed");
+    let mut streams = [Vec::new(), Vec::new()];
+    loop {
+        let event = follow.event();
+        if event["type"] == "job" {
+            assert_eq!(event["request"]["status"], "completed");
+            break;
+        }
+        assert_eq!(event["type"], "output");
+        streams[usize::from(event["stderr"].as_bool().unwrap())].extend(decoded(&event, "data"));
+    }
+    assert_eq!(streams, [result.stdout, result.stderr]);
     let detail = env.request("admin", json!({"method":"request_detail","request_id":id}));
     assert!(
         detail["actions"].as_array().unwrap().iter().any(
@@ -178,12 +205,13 @@ fn default_filter_reaches_cli_history_follow_and_exit_status() {
 }
 
 #[test]
-fn split_background_output_is_withheld_until_complete_and_reload_cannot_weaken_it() {
+fn filtered_cli_output_arrives_before_exit_and_reload_cannot_weaken_it() {
     let env = TestEnv::new();
     reload(&env, &strict_policy(&env));
+    warm_filter(&env);
     let [out, err] = payload(
         &env,
-        format!("password={CANARY}\n").as_bytes(),
+        format!("hello λ\npassword={CANARY}\n").as_bytes(),
         b"status: ready\n",
     );
     let gate = gate(&env);
@@ -198,21 +226,52 @@ fn split_background_output_is_withheld_until_complete_and_reload_cannot_weaken_i
     let id = submitted["request_id"].as_str().unwrap();
     assert!(PathBuf::from(format!("{}.ready", gate.display())).exists());
     assert_eq!(job(&env, id)["status"], "running");
-    assert_eq!(output_rows(&env, id), 0);
+    assert!(output_rows(&env, id) > 0);
     assert_not_persisted(&env, &CANARY.as_bytes()[..10]);
+    let mut caller = Process::spawn(
+        env.cli()
+            .args(["--quiet", "--principal", "exec", "follow", id])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    let mut received =
+        libzondtest::read_until(caller.child.stdout.as_mut().unwrap(), b"[REDACTED_SECRET]");
+    assert_eq!(received, "hello λ\n[REDACTED_SECRET]".as_bytes());
+    // The subprocess is still blocked on the FIFO: this proves live delivery.
+    assert!(caller.child.try_wait().unwrap().is_none());
+    assert_eq!(job(&env, id)["status"], "running");
     reload(&env, &env.policy);
     release(&gate);
-    let followed = checked(env.cli().args(["--principal", "exec", "follow", id]), 0);
-    assert_eq!(followed.stdout, b"[REDACTED_SECRET]\n");
-    assert!(String::from_utf8_lossy(&followed.stderr).contains("status: ready\n"));
+    assert_eq!(caller.wait(Duration::from_secs(90)).code(), Some(0));
+    caller
+        .child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut received)
+        .unwrap();
+    assert_eq!(received, "hello λ\n[REDACTED_SECRET]".as_bytes());
+    let mut stderr = String::new();
+    caller
+        .child
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(stderr, "status: ready\n");
     assert_eq!(job(&env, id)["status"], "completed");
     assert_not_persisted(&env, CANARY.as_bytes());
 }
 
 #[test]
-fn unsupported_and_oversized_output_fail_without_releasing_a_prefix() {
+fn unsupported_and_oversized_output_stop_without_releasing_secrets() {
     let env = TestEnv::new();
-    reload(&env, &strict_policy(&env));
+    reload(
+        &env,
+        &strict_policy(&env).replace("command_timeout_secs = 2", "command_timeout_secs = 30"),
+    );
+    warm_filter(&env);
     for stderr in [
         vec![0xff],
         vec![0],
@@ -236,17 +295,18 @@ fn unsupported_and_oversized_output_fail_without_releasing_a_prefix() {
         );
         let history = env.request("admin", json!({"method":"history"}));
         let id = history["requests"][0]["request_id"].as_str().unwrap();
-        assert_eq!(output_rows(&env, id), 0);
+        // Previously redacted chunks may remain; failing raw bytes never do.
         assert_eq!(job(&env, id)["status"], "failed");
         assert_not_persisted(&env, CANARY.as_bytes());
     }
 }
 
 #[test]
-fn background_output_keeps_the_hard_limit_and_cancellation_discards_buffers() {
+fn background_limits_and_cancellation_discard_unresolved_bytes() {
     for cancel in [false, true] {
         let env = TestEnv::new();
         reload(&env, &strict_policy(&env));
+        warm_filter(&env);
         let text = format!("password={CANARY}\n{}", "x".repeat(1450));
         let [out, err] = payload(&env, text.as_bytes(), b"");
         let gate = gate(&env);
@@ -259,7 +319,7 @@ fn background_output_keeps_the_hard_limit_and_cancellation_discards_buffers() {
         );
         assert_eq!(submitted["type"], "submitted", "{submitted}");
         let id = submitted["request_id"].as_str().unwrap();
-        assert_eq!(output_rows(&env, id), 0);
+        wait_for(|| output_rows(&env, id) > 0);
         if cancel {
             let pid = fs::read_to_string(format!("{}.ready", gate.display())).unwrap();
             assert_eq!(
@@ -278,7 +338,7 @@ fn background_output_keeps_the_hard_limit_and_cancellation_discards_buffers() {
                     .contains("output limit exceeded")
             );
         }
-        assert_eq!(output_rows(&env, id), 0);
+        assert!(output_rows(&env, id) > 0);
         assert_not_persisted(&env, CANARY.as_bytes());
     }
 }
@@ -309,7 +369,7 @@ fn named_operations_can_tighten_principal_opt_out_and_typed_rules_inherit_defaul
         env.cli().args(["--principal", "ops", "invoke", "filtered"]),
         0,
     );
-    assert_eq!(result.stdout, b"[REDACTED_SECRET]\n");
+    assert_eq!(result.stdout, b"[REDACTED_SECRET]");
 
     reload(&env, &strict_policy(&env));
     let proposal = env.request(
@@ -322,6 +382,90 @@ fn named_operations_can_tighten_principal_opt_out_and_typed_rules_inherit_defaul
         "exec",
         json!({"method":"invoke","operation":"filtered","args":[]}),
     );
-    assert_eq!(decoded(&result, "stdout"), b"[REDACTED_SECRET]\n");
+    assert_eq!(decoded(&result, "stdout"), b"[REDACTED_SECRET]");
     assert_not_persisted(&env, CANARY.as_bytes());
+}
+
+fn foreground_stream(env: &TestEnv, mut cli: Command, fail: bool) {
+    reload(
+        env,
+        &strict_policy(env).replace("command_timeout_secs = 2", "command_timeout_secs = 60"),
+    );
+    warm_filter(env);
+    let [out, err] = payload(
+        env,
+        format!("hello λ\npassword={CANARY}\n").as_bytes(),
+        if fail { &[0xff] } else { b"status: ready\n" },
+    );
+    let gate = gate(env);
+    let mut caller = Process::spawn(
+        cli.args([
+            "--quiet",
+            "exec",
+            env.probe.to_str().unwrap(),
+            "output_files",
+            &out,
+            &err,
+            gate.to_str().unwrap(),
+            "7",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped()),
+    );
+    let mut received =
+        libzondtest::read_until(caller.child.stdout.as_mut().unwrap(), b"[REDACTED_SECRET]");
+    assert_eq!(received, "hello λ\n[REDACTED_SECRET]".as_bytes());
+    assert!(caller.child.try_wait().unwrap().is_none());
+    let history = env.request("admin", json!({"method":"history"}));
+    let id = history["requests"][0]["request_id"].as_str().unwrap();
+    let record = job(env, id);
+    assert_eq!(record["status"], "running");
+    assert_eq!(record["backgrounded"], false);
+    release(&gate);
+    assert_eq!(
+        caller.wait(Duration::from_secs(30)).code(),
+        Some(if fail { 125 } else { 7 })
+    );
+    caller
+        .child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut received)
+        .unwrap();
+    // The completed snapshot must not replay already streamed bytes.
+    assert_eq!(received, "hello λ\n[REDACTED_SECRET]".as_bytes());
+    let mut stderr = String::new();
+    caller
+        .child
+        .stderr
+        .as_mut()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    if fail {
+        assert!(stderr.contains("command output withheld:"), "{stderr}");
+        assert_eq!(job(env, id)["status"], "failed");
+    } else {
+        assert_eq!(stderr, "status: ready\n");
+        assert_eq!(job(env, id)["result"]["code"], 7);
+    }
+    assert_not_persisted(env, CANARY.as_bytes());
+}
+
+#[test]
+fn foreground_streams_before_backgrounding_and_preserves_output_on_later_failure() {
+    for fail in [false, true] {
+        let env = TestEnv::new();
+        let mut cli = env.cli();
+        cli.args(["--principal", "exec"]);
+        foreground_stream(&env, cli, fail);
+    }
+}
+
+#[test]
+#[ignore = "requires OpenSSH client/server"]
+fn ssh_streams_filtered_output_before_backgrounding() {
+    let ssh = libzondtest::SshEnv::new();
+    foreground_stream(&ssh.env, ssh.remote("exec"), false);
 }

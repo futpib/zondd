@@ -1017,8 +1017,9 @@ async fn wait_attached(
     let mut changed = state.changed.subscribe();
     let mut notice = None;
     let mut deadline = None;
+    let mut after = 0;
     loop {
-        let (record, pending, timeout_secs) = {
+        let (record, pending, timeout_secs, (first, truncated, chunks)) = {
             let active = state.active.lock().unwrap();
             (
                 active.history.get(&request_id)?,
@@ -1027,9 +1028,45 @@ async fn wait_attached(
                     .get(&request_id)
                     .map(|entry| entry.request.clone()),
                 active.config.limits.command_timeout_secs,
+                active.history.output(&request_id, after, 32)?,
             )
         };
+        if after.saturating_add(1) < first || (after == 0 && truncated) {
+            wire::write(
+                write,
+                &Envelope::new(
+                    wire_id,
+                    Event::OutputTruncated {
+                        request_id: request_id.clone(),
+                        next_sequence: first,
+                    },
+                ),
+            )
+            .await?;
+            after = first - 1;
+        }
+        let had_output = !chunks.is_empty();
+        for chunk in chunks {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            wire::write(
+                write,
+                &Envelope::new(
+                    wire_id,
+                    Event::Output {
+                        request_id: request_id.clone(),
+                        sequence: chunk.sequence,
+                        stderr: chunk.stderr,
+                        data: STANDARD.encode(chunk.data),
+                    },
+                ),
+            )
+            .await?;
+            after = chunk.sequence;
+        }
         if record.is_terminal() {
+            if had_output {
+                continue;
+            }
             guard.armed = false;
             return Ok(match record.result {
                 Some(result) => serde_json::from_value(result)?,
@@ -1067,11 +1104,17 @@ async fn wait_attached(
                 guard.armed = false;
                 return Ok(Event::Submitted { request_id });
             }
+            if had_output {
+                continue;
+            }
             tokio::select! {
                 result = changed.changed() => result?,
                 _ = tokio::time::sleep_until(until) => {},
             }
         } else {
+            if had_output {
+                continue;
+            }
             changed.changed().await?;
         }
     }
@@ -1682,8 +1725,8 @@ async fn execute_request(state: Arc<State>, mut record: RequestRecord) -> Result
                     let _permit = permit;
                     let filter = config
                         .output_filter(&config.principals[&record.principal], operation.as_deref());
-                    let mut buffered = (filter == OutputFilter::Secrets)
-                        .then(|| output_filter::Buffer::new(config.limits.max_output_bytes));
+                    let filtered = (filter == OutputFilter::Secrets)
+                        .then(|| output_filter::Filter::new(config.limits.max_output_bytes));
                     let askpass = if sudo_password {
                         Some(install_askpass(
                             &state,
@@ -1724,34 +1767,17 @@ async fn execute_request(state: Arc<State>, mut record: RequestRecord) -> Result
                         &cwd,
                         askpass.as_ref().map(|g| g.path.as_path()),
                         |stderr, bytes| {
-                            if let Some(buffered) = &mut buffered {
-                                buffered.push(stderr, bytes)
-                            } else {
-                                append_output(
-                                    &state,
-                                    &id,
-                                    stderr,
-                                    bytes,
-                                    config.limits.max_output_bytes,
-                                )
-                            }
+                            append_output(
+                                &state,
+                                &id,
+                                stderr,
+                                bytes,
+                                config.limits.max_output_bytes,
+                            )
                         },
+                        filtered,
                     )
                     .await?;
-                    if let Some(buffered) = buffered {
-                        let [stdout, stderr] = buffered.finish().await?;
-                        for (is_err, bytes) in [(false, stdout), (true, stderr)] {
-                            if !bytes.is_empty() {
-                                append_output(
-                                    &state,
-                                    &id,
-                                    is_err,
-                                    &bytes,
-                                    config.limits.max_output_bytes,
-                                )?;
-                            }
-                        }
-                    }
                     return Ok((event, staging));
                 }
                 Step::Wait(deadline) => {

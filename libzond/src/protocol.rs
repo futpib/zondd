@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 /// Bump for incompatible command or response schemas, including rule records.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 pub const CLIENT_INFO: &str = "client-info";
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const UPGRADE: &str =

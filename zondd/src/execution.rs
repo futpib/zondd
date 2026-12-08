@@ -40,6 +40,7 @@ pub async fn execute(
     cwd: &Path,
     askpass: Option<&Path>,
     mut output: impl FnMut(bool, &[u8]) -> Result<()>,
+    mut filter: Option<crate::output_filter::Filter>,
 ) -> Result<Event> {
     let mut process = start(command, cwd, askpass)?;
     let stdout = process
@@ -74,8 +75,26 @@ pub async fn execute(
                 unsafe { libc::kill(-(process.group as i32), libc::SIGKILL); }
             }
             chunk = rx.recv(), if !eof => match chunk {
-                Some((is_err, bytes)) => output(is_err, &bytes?)?,
+                Some((is_err, bytes)) => {
+                    let bytes = bytes?;
+                    let bytes = if let Some(filter) = &mut filter {
+                        filter.push(is_err, bytes).await?
+                    } else {
+                        bytes
+                    };
+                    if !bytes.is_empty() {
+                        output(is_err, &bytes)?;
+                    }
+                },
                 None => eof = true,
+            }
+        }
+    }
+    if let Some(filter) = filter {
+        let [stdout, stderr] = filter.finish()?;
+        for (is_err, bytes) in [(false, stdout), (true, stderr)] {
+            if !bytes.is_empty() {
+                output(is_err, &bytes)?;
             }
         }
     }

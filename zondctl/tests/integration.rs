@@ -187,11 +187,18 @@ fn approval_notices_preserve_streams_exit_codes_and_json() {
                 .lines()
                 .map(|line| libzondtest::serde_json::from_str(line).unwrap())
                 .collect();
-            assert_eq!(events.len(), 2);
             assert_eq!(events[0]["type"], "pending");
-            assert_eq!(events[1]["type"], "completed");
-            assert_eq!(decoded(&events[1], "stdout"), b"raw-out");
-            assert_eq!(decoded(&events[1], "stderr"), b"raw-err");
+            let completed = events.last().unwrap();
+            assert_eq!(completed["type"], "completed");
+            assert_eq!(decoded(completed, "stdout"), b"raw-out");
+            assert_eq!(decoded(completed, "stderr"), b"raw-err");
+            let mut streams = [Vec::new(), Vec::new()];
+            for event in &events[1..events.len() - 1] {
+                assert_eq!(event["type"], "output");
+                streams[usize::from(event["stderr"].as_bool().unwrap())]
+                    .extend(decoded(event, "data"));
+            }
+            assert_eq!(streams, [b"raw-out".to_vec(), b"raw-err".to_vec()]);
             assert!(stderr.is_empty(), "{stderr}");
         } else {
             assert_eq!(stdout, "raw-out");
@@ -378,7 +385,8 @@ fn ssh_command_waits_for_local_cli_approval() {
         0,
     );
     let event = read_json(&mut stdout);
-    assert_eq!(decoded(&event, "stdout"), b"ssh-approved");
+    assert_eq!(decoded(&event, "data"), b"ssh-approved");
+    assert_eq!(read_json(&mut stdout)["type"], "completed");
     assert!(remote.wait(Duration::from_secs(5)).success());
 }
 
@@ -423,7 +431,11 @@ fn forced_bridge_exits_even_while_ssh_stdin_remains_open() {
     )
     .unwrap();
     let event = read_json(remote.child.stdout.as_mut().unwrap());
-    assert_eq!(event["body"]["type"], "completed");
+    assert_eq!(event["body"]["type"], "output");
+    assert_eq!(
+        read_json(remote.child.stdout.as_mut().unwrap())["body"]["type"],
+        "completed"
+    );
     assert!(remote.wait(Duration::from_secs(5)).success());
     drop(stdin);
 }
