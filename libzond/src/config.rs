@@ -91,10 +91,38 @@ pub enum Decision {
     Ask,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFilter {
+    None,
+    #[default]
+    Secrets,
+}
+
+impl OutputFilter {
+    pub fn none() -> Self {
+        Self::None
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    pub fn combine(self, other: Self) -> Self {
+        if self == Self::Secrets || other == Self::Secrets {
+            Self::Secrets
+        } else {
+            Self::None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Principal {
     pub cwd: PathBuf,
+    #[serde(default)]
+    pub output_filter: OutputFilter,
     #[serde(default)]
     pub allow_exec: bool,
     #[serde(default)]
@@ -129,6 +157,11 @@ pub struct Operation {
     pub decision: Decision,
     #[serde(default)]
     pub sudo_password: bool,
+    #[serde(
+        default = "OutputFilter::none",
+        skip_serializing_if = "OutputFilter::is_none"
+    )]
+    pub output_filter: OutputFilter,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -173,6 +206,14 @@ pub fn validate_cwd(cwd: &Path) -> Result<()> {
 }
 
 impl Config {
+    pub fn output_filter(&self, principal: &Principal, operation: Option<&str>) -> OutputFilter {
+        principal.output_filter.combine(
+            operation
+                .and_then(|name| self.operations.get(name))
+                .map_or(OutputFilter::None, |op| op.output_filter),
+        )
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text)?;
         config.validate()?;
@@ -312,6 +353,7 @@ impl Config {
                     name: name.clone(),
                     description: op.description.clone(),
                     arguments: op.arguments.clone(),
+                    output_filter: p.output_filter.combine(op.output_filter),
                 })
             })
             .collect()
@@ -349,6 +391,7 @@ fn default_principals() -> BTreeMap<String, Principal> {
         "default".into(),
         Principal {
             cwd: crate::paths::home_dir(),
+            output_filter: OutputFilter::Secrets,
             allow_exec: true,
             default: Decision::Ask,
             operations: Vec::new(),
@@ -360,7 +403,7 @@ fn default_principals() -> BTreeMap<String, Principal> {
 /// An editable representation of the policy used when no policy file exists.
 pub fn default_policy() -> String {
     format!(
-        "# Built-in policy: every command requires approval.\n[approvals]\nenabled = true\ntimeout_secs = 300\n\n[principals.default]\ncwd = {}\nallow_exec = true\ndefault = \"ask\"\n",
+        "# Built-in policy: every command requires approval.\n[approvals]\nenabled = true\ntimeout_secs = 300\n\n[principals.default]\ncwd = {}\noutput_filter = \"secrets\"\nallow_exec = true\ndefault = \"ask\"\n",
         serde_json::to_string(&crate::paths::home_dir()).expect("home path")
     )
 }

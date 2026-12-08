@@ -20,7 +20,7 @@ Future<StreamIterator<String>> callerEvents(SSHSession session) async {
         utf8.encode(
           '${jsonEncode({
             'handshake': 1,
-            'protocols': [2],
+            'protocols': [3],
             'capabilities': [],
           })}\n',
         ),

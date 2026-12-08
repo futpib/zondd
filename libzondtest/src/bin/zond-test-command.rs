@@ -8,6 +8,26 @@ use std::{
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     match args[1].as_str() {
+        "output_files" => {
+            let bytes = std::fs::read(&args[2]).unwrap();
+            let split = bytes.len() / 2;
+            std::io::stdout().write_all(&bytes[..split]).unwrap();
+            std::io::stdout().flush().unwrap();
+            if args[4] != "-" {
+                std::fs::write(format!("{}.ready", args[4]), std::process::id().to_string())
+                    .unwrap();
+                std::io::Read::read_to_end(
+                    &mut std::fs::File::open(&args[4]).unwrap(),
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            }
+            std::io::stdout().write_all(&bytes[split..]).unwrap();
+            std::io::stderr()
+                .write_all(&std::fs::read(&args[3]).unwrap())
+                .unwrap();
+            std::process::exit(args[5].parse().unwrap());
+        }
         "adapter" => {
             let listener = std::os::unix::net::UnixListener::bind(&args[2]).unwrap();
             let (mut stream, _) = listener.accept().unwrap();

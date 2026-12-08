@@ -25,6 +25,9 @@ for agent tools.
 CLI, and the Android app handles review and credentials. Transport uses your
 existing OpenSSH server, optionally reached through [iroh-ssh](https://github.com/futpib/iroh-ssh).
 The default policy asks for approval on every valid command request.
+Command output is buffered and aggressively redacted for secrets by default,
+before it reaches callers or history. See [output filtering](docs/reference.md#output-filtering)
+for its limits and the explicit opt-out.
 
 ## Rule language
 

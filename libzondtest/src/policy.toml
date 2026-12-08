@@ -9,6 +9,9 @@ max_connections = 4
 max_running = 2
 [principals.exec]
 cwd = "/tmp"
+# Transport fixtures exercise arbitrary bytes and live output. Filtering tests
+# remove these explicit opt-outs to exercise the production default.
+output_filter = "none"
 allow_exec = true
 default = "ask"
 [[principals.exec.rules]]
@@ -30,6 +33,7 @@ program = "/usr/bin/yes"
 decision = "allow"
 [principals.ops]
 cwd = "/tmp"
+output_filter = "none"
 operations = ["greet"]
 [operations.greet]
 program = "/usr/bin/printf"

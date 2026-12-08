@@ -4,6 +4,7 @@
 
 - [Configure the receiver](#configure-the-receiver)
 - [Send operations](#send-operations)
+- [Output filtering](#output-filtering)
 - [Apply policy changes](#apply-policy-changes)
 - [Inspect caller permissions](#inspect-caller-permissions)
 - [Propose reusable typed rules](#propose-reusable-typed-rules)
@@ -272,20 +273,68 @@ zondctl --host alice@server --identity ~/.ssh/caller cancel REQUEST_ID
 # Named operations use invoke OPERATION [ARGS...] the same way.
 ```
 
-`follow` streams retained output first, then live stdout and stderr, and exits
+`follow` sends retained output first, then newly released stdout and stderr, and exits
 with the job's result. It may be disconnected and restarted; `--after SEQUENCE`
 resumes after an output chunk sequence from `--json` mode. Automatic following
 also emits the `submitted`, output and final job events in JSON mode. Once
 following, Ctrl-C exits the CLI with status 130 and leaves the job running;
 use `cancel` to stop it. A gap event warns
 when earlier output has been discarded. `cancel` kills the job's process group.
-Once a command moves to the background, it has no wall-time timeout and
-`max_output_bytes` becomes a per-job output retention cap. Before that point,
-disconnect cancels the command and exceeding the output limit kills it.
+Once a command moves to the background, it has no wall-time timeout. With the
+default secret filtering, output stays buffered until completion and
+`max_output_bytes` remains a hard combined stdout/stderr limit. With filtering
+explicitly disabled, output streams live and this limit becomes a per-job
+retention cap after backgrounding. Before that point, disconnect cancels the
+command and exceeding the output limit kills it.
 `max_running` still limits concurrent processes. Backgrounded output and status
 survive caller disconnects, but stopping the daemon interrupts running jobs.
 Commands still have null stdin and no PTY, so programs that need interactive
 input cannot run this way.
+
+## Output filtering
+
+Every principal defaults to `output_filter = "secrets"`, including existing
+policies that omit the field and the built-in policy. This is the strictest
+mode: pinned `secrets_scanner` rules plus conservative credential-field,
+authorization/cookie, URL userinfo, private-key, hex/UUID and high-entropy token
+rules. Short credential-labelled values are redacted regardless of entropy.
+Expect false positives, including hashes, identifiers and some URLs. Matches
+are replaced with `[REDACTED_SECRET]`; inline `gitleaks:allow` markers cannot
+suppress filtering. Rules are bundled with the receiver and do not use cache
+or environment overrides.
+
+Filtering runs in `zondd`, for raw commands, named operations and reusable typed
+rules. The receiver buffers the entire stdout and stderr in memory, scans them
+separately after process exit, and releases only redacted bytes to callers,
+`follow`, history and SQLite. Secrets split across pipe reads are scanned together.
+There is no live output in this mode. Cancellation or execution failure discards
+the buffer. Nonzero exit status still returns filtered output and the original
+status. Running jobs retain their admission-time filter even across policy reloads;
+the `execution_started` action records the effective mode.
+
+The combined raw and redacted output must each fit `[limits] max_output_bytes`
+(default 1 MiB), even for background jobs. Crossing the raw limit terminates the
+command. Invalid UTF-8, control characters other than tab/CR/LF, scanner errors,
+scan timeouts and oversized redacted output cause an error with **all output
+withheld**. This includes binary screenshots and terminal escape sequences.
+
+To deliberately allow unfiltered bytes and streaming, set `output_filter = "none"`
+on the receiving principal. A named operation may set `output_filter = "secrets"`
+to tighten such a principal. An operation's omitted or `"none"` setting inherits
+the principal's minimum; it cannot weaken a `"secrets"` principal. There is no
+caller flag to bypass filtering. `permissions`, `check` and `operations`
+expose the policy or effective mode. This adds policy metadata to command protocol 3; upgrade `zondctl` and `zondd`
+together. Older clients receive an explicit protocol upgrade error.
+
+This is a heuristic output filter, not a confidentiality guarantee or browser
+sandbox. It cannot recognize every unlabelled password or arbitrary encoding,
+and does not reconstruct secrets split between streams or requests. It does
+not inspect images/OCR, downloads, files written by commands, browser network
+requests, or application-adapter traffic. Exact argv, rule definitions and
+application prompts remain audit data: do not put secrets there. Existing
+history and backups are not rewritten. For a browser operation, keep browser-side
+masking of password fields, cookies and storage, and restrict what the browser
+can access as well.
 
 ## Apply policy changes
 
@@ -811,7 +860,8 @@ password dialog. Each sudo prompt creates a new challenge, including prompts
 after a long backgrounded build. A challenge waits up to 24 hours; cancel the
 job to end it sooner. Passwords are sent only over the local admin/control
 connection and are excluded from history and daemon logs. Command output is
-still retained, so the operation must not print secrets. Package build scripts
+filtered by default before retention, but the operation must still avoid printing
+secrets that heuristics might miss. Package build scripts
 run with the user's access and can invoke sudo; review the software sources
 before authorizing an unattended AUR upgrade.
 
@@ -896,8 +946,9 @@ SQLite reuses freed pages, erases deleted content, checkpoints its WAL, and
 compacts the database when substantial free space accumulates. This is ordinary
 database cleanup, not a guarantee of secure erasure from backups or storage media.
 
-Background-capable output is
-stored in bounded per-request chunks; `follow` reads those chunks. Unfinished
+Released output is stored in bounded per-request chunks; `follow` reads those
+chunks. With default filtering, no output is stored before scanning completes.
+Unfinished
 records on startup are marked interrupted; they are never automatically replayed.
 
 ```sh
@@ -1090,8 +1141,9 @@ approved named operation sets `sudo_password = true`; all have a 077 umask and
 disabled core dumps.
 There are limits on frame size, connections, queue size, and running commands.
 Attached commands have a collected-output limit; disconnect kills their
-process group. Exceeding the execution deadline moves them to the background
-with bounded retained output. Backgrounded jobs can be cancelled by their owner
+process group. Exceeding the execution deadline moves them to the background.
+Secret filtering keeps a hard output limit and withholds output until completion;
+explicitly unfiltered jobs retain a bounded tail. Backgrounded jobs can be cancelled by their owner
 or an admin. A deliberately hostile descendant can escape its process group;
 there is no per-request cgroup, filesystem or network sandbox.
 The supplied systemd user service cleans its entire cgroup on shutdown.
@@ -1193,17 +1245,17 @@ One UTF-8 JSON object followed by LF per frame. Every command connection starts
 with a stable handshake, before any command or credential is sent:
 
 ```json
-{"handshake":1,"protocols":[2],"capabilities":["client-info"]}
+{"handshake":1,"protocols":[3],"capabilities":["client-info"]}
 ```
 
 The peer responds with its selected command protocol, the intersection of
 supported optional capabilities, and its diagnostic build identity:
 
 ```json
-{"handshake":1,"protocol":2,"capabilities":["client-info"],"peer":{"name":"zondd","version":"0.1.0 (build)"},"error":null}
+{"handshake":1,"protocol":3,"capabilities":["client-info"],"peer":{"name":"zondd","version":"0.1.0 (build)"},"error":null}
 ```
 
-Only **command protocol 2** is implemented. Breaking command, response, or rule
+Only **command protocol 3** is implemented. Breaking command, response, or rule
 schema changes bump that number; old command schemas are not translated or kept
 as alternate implementations. The small handshake and error format stay stable.
 No common protocol produces `protocol: null`, an empty capabilities list, and an
@@ -1251,8 +1303,9 @@ or `follow` session, but do not cancel a backgrounded job. Responses echo
 the version and ID. An optional `pending` event precedes one terminal event:
 `completed`, `rejected`, `error`, `operations`, `permissions`, `checked`,
 `queue`, `resolved`, `credential_answered`, `status`, `submitted`, `job`, or `cancelled`.
-`completed.stdout` and `.stderr` are base64 strings so arbitrary output bytes
-survive JSON transport; `code` or `signal` describes termination.
+`completed.stdout` and `.stderr` are base64 strings; `code` or `signal` describes
+termination. Arbitrary output bytes survive JSON transport only when output
+filtering is explicitly disabled; the default accepts and redacts text only.
 
 Principal methods: `run`, `invoke`, `follow`, `job`, `request_detail`, `cancel`,
 `withdraw`, `propose_rule`, `wait_rule`, `rules`, `list_operations`, `permissions`,

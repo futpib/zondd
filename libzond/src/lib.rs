@@ -172,6 +172,11 @@ pub struct PolicyCheck {
     #[serde(default)]
     pub rules_revision: String,
     pub decision: config::Decision,
+    #[serde(
+        default = "config::OutputFilter::none",
+        skip_serializing_if = "config::OutputFilter::is_none"
+    )]
+    pub output_filter: config::OutputFilter,
     pub policy_decision: Option<config::Decision>,
     pub reason: String,
     pub command: Option<Command>,
@@ -341,6 +346,11 @@ pub struct OperationInfo {
     pub name: String,
     pub description: String,
     pub arguments: Vec<config::Argument>,
+    #[serde(
+        default = "config::OutputFilter::none",
+        skip_serializing_if = "config::OutputFilter::is_none"
+    )]
+    pub output_filter: config::OutputFilter,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -3,7 +3,7 @@ mod credentials;
 use crate::{
     create_new, execution,
     history::{History, now},
-    requirements,
+    output_filter, requirements,
     rules::Rules,
     security::Runtime,
 };
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use libzond::{
     AskpassReply, AskpassRequest, CallerPermissions, CheckInput, Command, CredentialChallenge,
     Envelope, Event, MAX_REQUEST_BYTES, Pending, PolicyCheck, Request, RequestRecord, SecretString,
-    config::{Config, Decision, validate_command, validate_cwd},
+    config::{Config, Decision, OutputFilter, validate_command, validate_cwd},
     wire,
 };
 use serde_json::json;
@@ -1416,6 +1416,13 @@ fn caller_query(
                 revision: active.revision.clone(),
                 rules_revision: active.rules.revision(Some(&name))?,
                 decision: Decision::Deny,
+                output_filter: active.config.output_filter(
+                    p,
+                    match &input {
+                        CheckInput::Invoke { operation, .. } => Some(operation.as_str()),
+                        _ => None,
+                    },
+                ),
                 policy_decision: None,
                 reason: String::new(),
                 command: None,
@@ -1617,7 +1624,11 @@ fn advance(state: &Arc<State>, id: &str) -> Result<Step> {
                 "allowed by policy"
             }
             .into();
-            let detail = json!({"revision":active.revision,"authorization":entry.record.reason,"command":entry.request.command,"cwd":entry.request.cwd,"rule":entry.rule,"detached":entry.record.detached,"command_timeout_secs":config.limits.command_timeout_secs,"max_output_bytes":config.limits.max_output_bytes});
+            let output_filter = config.output_filter(
+                &config.principals[&entry.record.principal],
+                entry.request.operation.as_deref(),
+            );
+            let detail = json!({"revision":active.revision,"authorization":entry.record.reason,"command":entry.request.command,"cwd":entry.request.cwd,"rule":entry.rule,"detached":entry.record.detached,"command_timeout_secs":config.limits.command_timeout_secs,"max_output_bytes":config.limits.max_output_bytes,"output_filter":output_filter});
             active
                 .history
                 .record(&mut entry.record, "execution_started", detail)?;
@@ -1669,6 +1680,10 @@ async fn execute_request(state: Arc<State>, mut record: RequestRecord) -> Result
                     permit,
                 } => {
                     let _permit = permit;
+                    let filter = config
+                        .output_filter(&config.principals[&record.principal], operation.as_deref());
+                    let mut buffered = (filter == OutputFilter::Secrets)
+                        .then(|| output_filter::Buffer::new(config.limits.max_output_bytes));
                     let askpass = if sudo_password {
                         Some(install_askpass(
                             &state,
@@ -1708,22 +1723,35 @@ async fn execute_request(state: Arc<State>, mut record: RequestRecord) -> Result
                         &command,
                         &cwd,
                         askpass.as_ref().map(|g| g.path.as_path()),
-                        move |stderr, bytes| {
-                            let mut active = state.active.lock().unwrap();
-                            let truncated = active.history.append_output(
-                                &id,
-                                stderr,
-                                bytes,
-                                config.limits.max_output_bytes,
-                            )?;
-                            let backgrounded = active.history.get(&id)?.backgrounded;
-                            drop(active);
-                            state.changed.send_replace(());
-                            ensure!(!truncated || backgrounded, "command output limit exceeded");
-                            Ok(())
+                        |stderr, bytes| {
+                            if let Some(buffered) = &mut buffered {
+                                buffered.push(stderr, bytes)
+                            } else {
+                                append_output(
+                                    &state,
+                                    &id,
+                                    stderr,
+                                    bytes,
+                                    config.limits.max_output_bytes,
+                                )
+                            }
                         },
                     )
                     .await?;
+                    if let Some(buffered) = buffered {
+                        let [stdout, stderr] = buffered.finish().await?;
+                        for (is_err, bytes) in [(false, stdout), (true, stderr)] {
+                            if !bytes.is_empty() {
+                                append_output(
+                                    &state,
+                                    &id,
+                                    is_err,
+                                    &bytes,
+                                    config.limits.max_output_bytes,
+                                )?;
+                            }
+                        }
+                    }
                     return Ok((event, staging));
                 }
                 Step::Wait(deadline) => {
@@ -1812,6 +1840,16 @@ async fn execute_request(state: Arc<State>, mut record: RequestRecord) -> Result
         .record(&mut record, "request_finished", detail)?;
     state.changed.send_replace(());
     Ok(event)
+}
+
+fn append_output(state: &State, id: &str, stderr: bool, bytes: &[u8], limit: usize) -> Result<()> {
+    let mut active = state.active.lock().unwrap();
+    let truncated = active.history.append_output(id, stderr, bytes, limit)?;
+    let backgrounded = active.history.get(id)?.backgrounded;
+    drop(active);
+    state.changed.send_replace(());
+    ensure!(!truncated || backgrounded, "command output limit exceeded");
+    Ok(())
 }
 
 async fn admin(state: &State, request: Request, actor: serde_json::Value) -> Result<Event> {

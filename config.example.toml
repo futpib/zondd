@@ -16,6 +16,10 @@ max_connections = 128
 
 [principals.automation]
 cwd = "/"
+# Aggressive secret redaction is also the default when this field is omitted.
+# Output is buffered until completion; binary/oversized output is withheld.
+# Set "none" explicitly only for a principal that needs unfiltered output.
+output_filter = "secrets"
 allow_exec = true
 default = "ask"
 operations = ["service-status"]
@@ -41,10 +45,13 @@ decision = "deny"
 
 [principals.monitor]
 cwd = "/"
+output_filter = "secrets"
 allow_exec = false
 operations = ["service-status"]
 
 [operations.service-status]
+# An operation may also set output_filter = "secrets" to tighten a principal
+# with output_filter = "none". Operations cannot weaken principal filtering.
 description = "Check the state of an explicitly listed service"
 program = "/usr/bin/systemctl"
 fixed_args = ["--user", "is-active", "--"]

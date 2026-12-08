@@ -1,6 +1,6 @@
 use libzond::{
     Command, Envelope, Request,
-    config::{Config, Decision},
+    config::{Config, Decision, OutputFilter},
     wire,
 };
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -37,6 +37,7 @@ fn defaults_require_review_and_explicit_policies_keep_their_boundaries() {
         let c = Config::parse(&text).unwrap();
         assert!(c.approvals.enabled);
         let p = &c.principals["default"];
+        assert_eq!(p.output_filter, OutputFilter::Secrets);
         assert!(p.allow_exec);
         assert_eq!(
             p.decision(&Command {
@@ -53,6 +54,47 @@ fn defaults_require_review_and_explicit_policies_keep_their_boundaries() {
     assert!(!c.principals["closed"].allow_exec);
     assert_eq!(c.principals["closed"].default, Decision::Deny);
     assert!(Config::parse("[principals]").unwrap().principals.is_empty());
+}
+
+#[test]
+fn output_filter_defaults_are_strict_and_operations_can_only_tighten_them() {
+    let config = Config::parse(POLICY).unwrap();
+    let principal = &config.principals["test"];
+    assert_eq!(config.output_filter(principal, None), OutputFilter::Secrets);
+    assert_eq!(
+        config.operations_for(principal)[0].output_filter,
+        OutputFilter::Secrets
+    );
+    for (principal_filter, operation_filter, expected) in [
+        ("secrets", "none", OutputFilter::Secrets),
+        ("none", "secrets", OutputFilter::Secrets),
+        ("none", "none", OutputFilter::None),
+    ] {
+        let policy = POLICY
+            .replace(
+                "[principals.test]",
+                &format!("[principals.test]\noutput_filter = {principal_filter:?}"),
+            )
+            .replace(
+                "[operations.service]",
+                &format!("[operations.service]\noutput_filter = {operation_filter:?}"),
+            );
+        let config = Config::parse(&policy).unwrap();
+        let principal = &config.principals["test"];
+        assert_eq!(config.output_filter(principal, Some("service")), expected);
+        // In particular, serializing an explicit opt-out must not lose it and
+        // silently turn filtering back on when a client deserializes permissions.
+        let roundtrip: libzond::config::Principal =
+            serde_json::from_value(serde_json::to_value(principal).unwrap()).unwrap();
+        assert_eq!(roundtrip.output_filter, principal.output_filter);
+    }
+    assert!(
+        Config::parse(&POLICY.replace(
+            "[principals.test]",
+            "[principals.test]\noutput_filter = \"off\""
+        ))
+        .is_err()
+    );
 }
 
 #[test]

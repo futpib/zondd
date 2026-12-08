@@ -67,7 +67,7 @@ fn local_clients_report_versions_and_missing_metadata_is_explicit() {
             "uid=",
             "pid=",
             "role=\"admin\"",
-            "protocol=2",
+            "protocol=3",
             "method=\"status\"",
         ] {
             assert!(line.contains(field), "{line}");

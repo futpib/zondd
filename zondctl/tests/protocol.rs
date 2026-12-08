@@ -30,9 +30,9 @@ fn diagnostics_are_optional_and_unknown_extensions_cannot_grant_authority() {
     let mut socket = connect(&env);
     let welcome = send(
         &mut socket,
-        json!({"handshake":1,"protocols":[2],"capabilities":["future-diagnostics"]}),
+        json!({"handshake":1,"protocols":[3],"capabilities":["future-diagnostics"]}),
     );
-    assert_eq!(welcome["protocol"], 2);
+    assert_eq!(welcome["protocol"], 3);
     assert_eq!(welcome["capabilities"], json!([]));
     let response = send(
         &mut socket,
@@ -49,7 +49,7 @@ fn diagnostics_are_optional_and_unknown_extensions_cannot_grant_authority() {
     let mut socket = connect(&env);
     send(
         &mut socket,
-        json!({"handshake":1,"protocols":[2],"capabilities":[]}),
+        json!({"handshake":1,"protocols":[3],"capabilities":[]}),
     );
     let response = send(
         &mut socket,
@@ -74,7 +74,7 @@ fn unnegotiated_requests_versions_and_diagnostics_fail_before_dispatch() {
             .unwrap()
             .contains("protocol negotiation required")
     );
-    for (handshake, protocols) in [(1, vec![999]), (999, vec![2])] {
+    for (handshake, protocols) in [(1, vec![2]), (1, vec![999]), (999, vec![3])] {
         let mut stream = connect(&env);
         let response = send(
             &mut stream,
@@ -91,7 +91,7 @@ fn unnegotiated_requests_versions_and_diagnostics_fail_before_dispatch() {
     let mut stream = connect(&env);
     send(
         &mut stream,
-        json!({"handshake":1,"protocols":[2],"capabilities":[]}),
+        json!({"handshake":1,"protocols":[3],"capabilities":[]}),
     );
     let response = send(
         &mut stream,
@@ -115,7 +115,7 @@ fn negotiated_commands_still_reject_unknown_and_duplicate_authority_fields() {
         r#"{"version":1,"id":1,"body":{"method":"permissions","principal":"admin"}}"#,
         r#"{"version":1,"id":1,"body":{"method":"permissions","method":"status"}}"#,
         r#"{"version":1,"id":1,"body":{"method":"permissions"},"actor":null,"actor":null}"#,
-        r#"{"handshake":1,"protocols":[2],"capabilities":[]}"#,
+        r#"{"handshake":1,"protocols":[3],"capabilities":[]}"#,
     ] {
         let mut stream = connect(&env);
         libzondtest::handshake(&mut stream.try_clone().unwrap(), &mut stream);
@@ -168,7 +168,7 @@ fn failed_handshakes_never_send_or_retry_the_command() {
             json!({"handshake":1,"protocol":999,"capabilities":[],"peer":{"name":"test","version":"1"},"error":null}),
         ),
         Some(
-            json!({"handshake":1,"protocol":2,"capabilities":["unoffered"],"peer":{"name":"test","version":"1"},"error":null}),
+            json!({"handshake":1,"protocol":3,"capabilities":["unoffered"],"peer":{"name":"test","version":"1"},"error":null}),
         ),
     ] {
         let path = env.dir.path().join("fault.sock");
@@ -179,7 +179,7 @@ fn failed_handshakes_never_send_or_retry_the_command() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let hello = read_json(&mut socket);
-            assert_eq!(hello["protocols"], json!([2]));
+            assert_eq!(hello["protocols"], json!([3]));
             assert!(hello.get("body").is_none());
             if let Some(response) = response {
                 writeln!(socket, "{response}").unwrap();
@@ -241,7 +241,7 @@ fn client_omits_diagnostics_when_the_peer_does_not_offer_them() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         read_json(&mut socket);
-        writeln!(socket, "{}", json!({"handshake":1,"protocol":2,"capabilities":[],"peer":{"name":"test","version":"1"},"error":null})).unwrap();
+        writeln!(socket, "{}", json!({"handshake":1,"protocol":3,"capabilities":[],"peer":{"name":"test","version":"1"},"error":null})).unwrap();
         let request = read_json(&mut socket);
         assert!(request.get("extensions").is_none(), "{request}");
         assert_eq!(request["body"]["method"], "status");
@@ -272,7 +272,7 @@ fn bridge_only_advertises_daemon_capabilities_and_always_binds_transport() {
             .unwrap();
         let hello = read_json(&mut socket);
         assert_eq!(hello["capabilities"], json!(["client-info"]));
-        writeln!(socket, "{}", json!({"handshake":1,"protocol":2,"capabilities":[],"peer":{"name":"test","version":"1"},"error":null})).unwrap();
+        writeln!(socket, "{}", json!({"handshake":1,"protocol":3,"capabilities":[],"peer":{"name":"test","version":"1"},"error":null})).unwrap();
         let request = read_json(&mut socket);
         assert!(request.get("extensions").is_none(), "{request}");
         assert_eq!(
@@ -306,11 +306,11 @@ fn bridge_only_advertises_daemon_capabilities_and_always_binds_transport() {
     writeln!(
         bridge.child.stdin.as_mut().unwrap(),
         "{}",
-        json!({"handshake":1,"protocols":[2],"capabilities":["client-info","future-capability"]})
+        json!({"handshake":1,"protocols":[3],"capabilities":["client-info","future-capability"]})
     )
     .unwrap();
     let welcome = read_json(bridge.child.stdout.as_mut().unwrap());
-    assert_eq!(welcome["protocol"], 2);
+    assert_eq!(welcome["protocol"], 3);
     assert_eq!(welcome["capabilities"], json!([]));
     writeln!(bridge.child.stdin.as_mut().unwrap(), "{}", json!({"version":1,"id":1,"body":{"method":"permissions"},"transport":{"evidence":"forged","ssh_key_fingerprint":"forged"}})).unwrap();
     assert_eq!(
@@ -342,8 +342,8 @@ fn assert_upgrade(command: &mut Command) {
 }
 
 #[test]
-#[ignore = "requires OpenSSH and ZONDD_OLD_BIN/ZONDCTL_OLD_BIN pre-negotiation binaries"]
-fn real_pre_negotiation_binaries_fail_clearly_in_both_directions_and_at_the_bridge() {
+#[ignore = "requires OpenSSH and ZONDD_OLD_BIN/ZONDCTL_OLD_BIN incompatible binaries"]
+fn real_incompatible_binaries_fail_clearly_in_both_directions_and_at_the_bridge() {
     let old_daemon = std::env::var_os("ZONDD_OLD_BIN").expect("ZONDD_OLD_BIN");
     let old_cli = std::env::var_os("ZONDCTL_OLD_BIN").expect("ZONDCTL_OLD_BIN");
     let ssh = SshEnv::new();
@@ -373,6 +373,12 @@ fn real_pre_negotiation_binaries_fail_clearly_in_both_directions_and_at_the_brid
     )
     .unwrap();
     ssh.env.stop_daemon();
+    // Older receivers do not know the output-filter setting in our transport fixture.
+    fs::write(
+        &ssh.env.config,
+        ssh.env.policy.replace("output_filter = \"none\"\n", ""),
+    )
+    .unwrap();
     fs::copy(old_daemon, &ssh.env.daemon).unwrap();
     ssh.env.start_daemon();
     assert_upgrade(ssh.env.cli().arg("status"));

@@ -1,6 +1,7 @@
 mod create_new;
 mod execution;
 mod history;
+mod output_filter;
 mod requirements;
 mod rules;
 mod security;

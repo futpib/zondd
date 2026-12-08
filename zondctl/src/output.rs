@@ -327,6 +327,12 @@ pub fn event(event: &Event) -> anyhow::Result<String> {
         Event::Permissions { permissions: p } => {
             field(&mut out, "Principal", &p.principal);
             field(&mut out, "Working directory", p.policy.cwd.display());
+            value(
+                &mut out,
+                "Output filter",
+                &serde_json::to_value(p.policy.output_filter)?,
+                0,
+            );
             field(
                 &mut out,
                 "Raw commands",
@@ -380,6 +386,12 @@ pub fn event(event: &Event) -> anyhow::Result<String> {
         Event::Checked { check } => {
             value(
                 &mut out,
+                "Output filter",
+                &serde_json::to_value(check.output_filter)?,
+                0,
+            );
+            value(
+                &mut out,
                 "Decision",
                 &serde_json::to_value(check.decision)?,
                 0,
@@ -407,6 +419,12 @@ pub fn event(event: &Event) -> anyhow::Result<String> {
             for (index, operation) in operations.iter().enumerate() {
                 writeln!(out, "{}. {}", index + 1, text(&operation.name)).unwrap();
                 field(&mut out, "Description", &operation.description);
+                value(
+                    &mut out,
+                    "Output filter",
+                    &serde_json::to_value(operation.output_filter)?,
+                    0,
+                );
                 out.push_str(&details(
                     "Arguments (positional order)",
                     &operation.arguments,
